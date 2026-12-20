@@ -1,0 +1,37 @@
+[package]
+name = "wcode"
+version = "0.1.0"
+description = "A lightweight desktop code editor for Windows built with Tauri and TypeScript."
+license = "GPL-3.0-only"
+edition = "2021"
+
+[lib]
+name = "wcode_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+futures-util = "0.3"
+rfd = "0.15"
+window-vibrancy = "0.6"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

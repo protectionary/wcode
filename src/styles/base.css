@@ -1,0 +1,233 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.38;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: var(--font-ui);
+  font-size: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  outline: none;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Unified macOS Xcode window shell */
+.shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: transparent;
+  border: 1px solid var(--shell-border);
+  border-radius: var(--radius-window);
+  overflow: hidden;
+}
+
+/* Full-width content split beneath the unified toolbar */
+.main-split {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Translucent left navigator (#262626-#282828) */
+.sidebar {
+  width: var(--sidebar-w);
+  min-width: 184px;
+  max-width: 420px;
+  background: var(--bg-sidebar);
+  backdrop-filter: var(--blur-glass);
+  -webkit-backdrop-filter: var(--blur-glass);
+  border-right: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.sidebar.collapsed {
+  display: none;
+}
+
+.center-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-editor);
+  position: relative;
+  overflow: hidden;
+}
+
+/* Translucent right inspector (#262626) */
+.inspector {
+  width: var(--inspector-w);
+  min-width: 248px;
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  background: var(--bg-inspector);
+  backdrop-filter: var(--blur-glass);
+  -webkit-backdrop-filter: var(--blur-glass);
+  border-left: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.inspector.collapsed {
+  display: none;
+}
+
+.resize-handle {
+  width: 4px;
+  margin: 0 -2px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  position: relative;
+  z-index: 6;
+}
+
+.resize-handle:hover::after,
+.resize-handle.dragging::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 1.5px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.resize-handle.hidden {
+  display: none;
+}
+
+.terminal-resize {
+  height: 4px;
+  margin-top: -2px;
+  margin-bottom: -2px;
+  flex-shrink: 0;
+  cursor: row-resize;
+  background: transparent;
+  position: relative;
+  z-index: 6;
+}
+
+.terminal-resize:hover::after,
+.terminal-resize.dragging::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 1.5px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.terminal-resize.hidden {
+  display: none;
+}
+
+.hidden {
+  display: none !important;
+}
+
+svg.icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: block;
+  shape-rendering: geometricPrecision;
+}
+
+svg.icon path,
+svg.icon circle,
+svg.icon rect,
+svg.icon line,
+svg.icon polyline,
+svg.icon polygon {
+  vector-effect: non-scaling-stroke;
+}
+
+svg.icon-sm {
+  width: 15px;
+  height: 15px;
+}
+
+svg.icon-brand {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: block;
+  shape-rendering: geometricPrecision;
+}
+
+svg.icon-lg {
+  width: 16px;
+  height: 16px;
+}
+
+svg.icon-file {
+  width: 16px;
+  height: 16px;
+  color: var(--fg-secondary);
+}
