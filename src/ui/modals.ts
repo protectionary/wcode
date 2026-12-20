@@ -1,268 +1,708 @@
-import { icons } from "../icons";
+import { detectProviderBrand, icons, providerBrandIcon } from "../icons";
 import { api } from "../ipc";
-import { applyAppearanceVars, DEFAULT_CONFIG, getColorScheme, notify, setColorScheme, state } from "../state";
-import type { ProviderKind, ProviderProfile } from "../types";
+import {
+  applyAppearanceVars,
+  DEFAULT_TOOLBAR_ORDER,
+  getColorScheme,
+  notify,
+  setColorSchemePref,
+  state,
+} from "../state";
+import { resolveEffectiveColors, SYNTAX_TOKEN_LABELS, THEME_PRESETS } from "../theme";
+import type { ColorSchemePref, ProviderKind, ProviderProfile } from "../types";
 import { TOOLBAR_CATALOG } from "./toolbar";
 
-const THEME_PRESETS = [
-  { id: "xcode", label: "Xcode Dark", lightLabel: "Xcode Light", bg: "#1e1e1e", lightBg: "#ffffff", bars: ["#e5e5e7", "#8e8e93", "#636366"], lightBars: ["#1d1d1f", "#6e6e73", "#a1a1a6"] },
-  { id: "graphite", label: "Graphite", lightLabel: "Graphite", bg: "#222224", lightBg: "#f7f7f9", bars: ["#e5e5e7", "#9a9aa0", "#6c6c72"], lightBars: ["#1d1d1f", "#68686e", "#9e9ea4"] },
-  { id: "dusk", label: "Dusk", lightLabel: "Dusk", bg: "#1e2028", lightBg: "#f4f5fa", bars: ["#e5e5e7", "#9298a8", "#646978"], lightBars: ["#1d1f29", "#606678", "#989eb0"] },
-  { id: "midnight", label: "Midnight", lightLabel: "Midnight", bg: "#181c22", lightBg: "#f0f4f8", bars: ["#e5e5e7", "#8c96a6", "#5f6876"], lightBars: ["#182028", "#5b6778", "#92a0b0"] },
-  { id: "slate", label: "Slate", lightLabel: "Slate", bg: "#1c2025", lightBg: "#f3f5f7", bars: ["#e5e5e7", "#929aa4", "#626a74"], lightBars: ["#1c2127", "#5e6873", "#949ea8"] },
-  { id: "ash", label: "Ash", lightLabel: "Ash", bg: "#242426", lightBg: "#f5f4f2", bars: ["#e5e5e7", "#98989e", "#6a6a70"], lightBars: ["#242321", "#6c6a66", "#a29f9a"] },
+const MONO_PRESETS = [
+  { label: "SF Mono", value: '"SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace' },
+  { label: "JetBrains Mono", value: '"JetBrains Mono", "SF Mono", Consolas, monospace' },
+  { label: "Cascadia Code", value: '"Cascadia Code", "SF Mono", Consolas, monospace' },
 ];
 
-const FONT_PRESETS = [
-  { label: "SF Mono", value: `"SF Mono", ui-monospace, Menlo, monospace` },
-  { label: "JetBrains Mono", value: `"JetBrains Mono", ui-monospace, Menlo, monospace` },
-  { label: "Cascadia Code", value: `"Cascadia Code", ui-monospace, Consolas, monospace` },
+const PROSE_PRESETS = [
+  { label: "SF Pro", value: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", sans-serif' },
+  { label: "Segoe UI", value: '"Segoe UI Variable Text", "Segoe UI", sans-serif' },
+  { label: "Inter", value: '"Inter", -apple-system, "Segoe UI", sans-serif' },
+];
+
+type SettingsSection = "general" | "intelligence" | "themes" | "editing" | "shortcuts";
+
+interface SettingsHistoryEntry {
+  section: SettingsSection;
+  providerId?: string;
+}
+
+const SETTINGS_NAV: { id: SettingsSection; label: string; icon: () => string }[] = [
+  { id: "general", label: "General", icon: icons.settings },
+  { id: "intelligence", label: "Intelligence", icon: icons.sparkles },
+  { id: "themes", label: "Themes", icon: icons.sun },
+  { id: "editing", label: "Editing", icon: icons.edit },
+  { id: "shortcuts", label: "Shortcuts", icon: icons.terminal },
 ];
 
 export function openAppearanceModal(
-  onQuietChanged: (enabled: boolean) => void,
+  onEditorPrefsChanged: () => void,
   onFontChanged?: () => void,
 ): void {
-  let tab: "theme" | "fonts" | "editor" = "theme";
+  openSettingsWindow("themes", onEditorPrefsChanged, onFontChanged);
+}
 
-  const backdrop = makeBackdrop();
-  const modal = document.createElement("div");
-  modal.className = "modal";
-  backdrop.append(modal);
+export function openProvidersModal(): void {
+  openSettingsWindow("intelligence");
+}
+
+export function openSettingsWindow(
+  initialSection: SettingsSection = "intelligence",
+  onEditorPrefsChanged?: () => void,
+  onFontChanged?: () => void,
+): void {
+  const existing = document.querySelector(".settings-backdrop");
+  if (existing) existing.remove();
+
+  const profiles: ProviderProfile[] = structuredClone(state.config.providers);
+  let showTokenEditor = false;
+  let externalToolsEnabled = localStorage.getItem("wcode.externalTools") !== "0";
+
+  const history: SettingsHistoryEntry[] = [{ section: initialSection }];
+  let histIndex = 0;
+
+  const currentEntry = () => history[histIndex];
+  const navigate = (entry: SettingsHistoryEntry) => {
+    const cur = currentEntry();
+    if (cur.section === entry.section && cur.providerId === entry.providerId) return;
+    history.splice(histIndex + 1);
+    history.push(entry);
+    histIndex = history.length - 1;
+    render();
+  };
+
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop settings-backdrop";
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) void closeAndSave();
+  };
+
+  const win = document.createElement("div");
+  win.className = "settings-window";
+  backdrop.append(win);
+
+  const closeAndSave = async () => {
+    state.config.providers = profiles;
+    if (!profiles.some((p) => p.id === state.config.activeProviderId)) {
+      state.config.activeProviderId = profiles[0]?.id ?? "";
+    }
+    await api.saveConfig(state.config).catch(() => {});
+    await api.agentSwitchProvider().catch(() => {});
+    notify();
+    backdrop.remove();
+  };
 
   const render = () => {
-    modal.innerHTML = "";
-    const head = document.createElement("div");
-    head.className = "modal-head";
-    head.innerHTML = `<h2>Appearance</h2>`;
-    const closeX = document.createElement("button");
-    closeX.className = "sidebar-icon-tab";
-    closeX.innerHTML = icons.close();
-    closeX.onclick = () => backdrop.remove();
-    head.append(closeX);
-    modal.append(head);
+    win.innerHTML = "";
+    const cur = currentEntry();
 
-    const body = document.createElement("div");
-    body.className = "modal-body appearance-body";
+    // Left floating glass sidebar
+    const side = document.createElement("div");
+    side.className = "settings-sidebar";
+
+    const dots = document.createElement("div");
+    dots.className = "settings-dots";
+    const closeDot = document.createElement("button");
+    closeDot.type = "button";
+    closeDot.className = "win-dot close";
+    closeDot.title = "Close Settings";
+    closeDot.innerHTML = icons.closeTiny;
+    closeDot.onclick = () => void closeAndSave();
+    const minDot = document.createElement("span");
+    minDot.className = "win-dot settings-dot-muted";
+    const maxDot = document.createElement("span");
+    maxDot.className = "win-dot settings-dot-muted";
+    dots.append(closeDot, minDot, maxDot);
+    side.append(dots);
+
+    const nav = document.createElement("nav");
+    nav.className = "settings-nav";
+    for (const item of SETTINGS_NAV) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "settings-nav-item" + (cur.section === item.id ? " active" : "");
+      btn.innerHTML = `<span class="settings-nav-icon">${item.icon()}</span><span>${item.label}</span>`;
+      btn.onclick = () => navigate({ section: item.id });
+      nav.append(btn);
+    }
+    side.append(nav);
+
+    // Right content area
+    const main = document.createElement("div");
+    main.className = "settings-main";
+
+    const head = document.createElement("div");
+    head.className = "settings-head";
+
+    const histPill = document.createElement("div");
+    histPill.className = "settings-hist-pill";
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "settings-hist-btn";
+    backBtn.title = "Back";
+    backBtn.disabled = histIndex <= 0;
+    backBtn.innerHTML = icons.chevLeft();
+    backBtn.onclick = () => {
+      if (histIndex > 0) {
+        histIndex--;
+        render();
+      }
+    };
+    const fwdBtn = document.createElement("button");
+    fwdBtn.type = "button";
+    fwdBtn.className = "settings-hist-btn";
+    fwdBtn.title = "Forward";
+    fwdBtn.disabled = histIndex >= history.length - 1;
+    fwdBtn.innerHTML = icons.chevRight();
+    fwdBtn.onclick = () => {
+      if (histIndex < history.length - 1) {
+        histIndex++;
+        render();
+      }
+    };
+    histPill.append(backBtn, fwdBtn);
+
+    const titleEl = document.createElement("h2");
+    titleEl.className = "settings-title";
+    const activeProviderDetail =
+      cur.section === "intelligence" && cur.providerId
+        ? profiles.find((p) => p.id === cur.providerId)
+        : undefined;
+    titleEl.textContent = activeProviderDetail
+      ? activeProviderDetail.name
+      : SETTINGS_NAV.find((n) => n.id === cur.section)?.label ?? "Settings";
+
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "btn-pill-sm";
+    doneBtn.style.marginLeft = "auto";
+    doneBtn.textContent = "Done";
+    doneBtn.onclick = () => void closeAndSave();
+
+    head.append(histPill, titleEl, doneBtn);
+    main.append(head);
+
+    const scroll = document.createElement("div");
+    scroll.className = "settings-scroll";
+
+    if (cur.section === "intelligence") {
+      if (activeProviderDetail) {
+        renderProviderDetailPane(scroll, activeProviderDetail);
+      } else {
+        renderIntelligencePane(scroll);
+      }
+    } else if (cur.section === "themes") {
+      renderThemesPane(scroll);
+    } else if (cur.section === "editing") {
+      renderEditingPane(scroll);
+    } else if (cur.section === "general") {
+      renderGeneralPane(scroll);
+    } else if (cur.section === "shortcuts") {
+      renderShortcutsPane(scroll);
+    }
+
+    main.append(scroll);
+    win.append(side, main);
+  };
+
+  const renderIntelligencePane = (scroll: HTMLElement) => {
+    // Hero card matching Xcode 27 Coding Intelligence card
+    const hero = document.createElement("div");
+    hero.className = "settings-card settings-hero-card";
+    hero.innerHTML = `<div class="settings-hero-badge">${icons.sparkles()}</div>
+      <div class="settings-hero-text">
+        <div class="settings-hero-title">Coding Intelligence</div>
+        <div class="settings-hero-desc">Supercharge your wcode experience with connected coding agents and your choice of model. Third-party models will have access to your project files and code.</div>
+      </div>`;
+    scroll.append(hero);
+
+    // Providers grouped list
+    const provLabel = document.createElement("div");
+    provLabel.className = "settings-section-label";
+    provLabel.textContent = "Providers";
+    scroll.append(provLabel);
+
+    const provCard = document.createElement("div");
+    provCard.className = "settings-card settings-list-card";
+
+    for (const p of profiles) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "settings-provider-row";
+      const brand = detectProviderBrand(`${p.name} ${p.model} ${p.baseUrl} ${p.command}`);
+      const sub =
+        p.kind === "acp"
+          ? `ACP Agent · ${p.command || "stdio"}`
+          : p.model
+            ? `${p.model}`
+            : p.kind === "gemini"
+              ? "Gemini REST API"
+              : "OpenAI-Compatible API";
+      row.innerHTML = `<span class="settings-provider-icon brand-bg-${brand}">${providerBrandIcon(`${p.name} ${p.model} ${p.baseUrl} ${p.command}`, 18)}</span>
+        <span class="settings-provider-meta">
+          <span class="settings-provider-name">${escapeHtmlLocal(p.name)}${p.id === state.config.activeProviderId ? ' <span class="settings-active-pill">Active</span>' : ""}</span>
+          <span class="settings-provider-sub">${escapeHtmlLocal(sub)}</span>
+        </span>
+        <span class="settings-row-chev">${icons.chevRight()}</span>`;
+      row.onclick = () => navigate({ section: "intelligence", providerId: p.id });
+      provCard.append(row);
+    }
+    scroll.append(provCard);
+
+    // Right-aligned "Add a Provider…" button
+    const addRow = document.createElement("div");
+    addRow.className = "settings-action-row";
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "settings-pill-btn";
+    addBtn.textContent = "Add a Provider…";
+    addBtn.onclick = () => {
+      const id = `custom-${Date.now()}`;
+      profiles.push({
+        id,
+        name: "Custom Provider",
+        kind: "openai",
+        command: "",
+        args: [],
+        env: {},
+        baseUrl: "http://localhost:11434/v1",
+        model: "",
+        apiKey: "",
+        apiKeyEnv: "",
+      });
+      navigate({ section: "intelligence", providerId: id });
+    };
+    addRow.append(addBtn);
+    scroll.append(addRow);
+
+    // Bottom toggle card matching "Xcode Tools"
+    const toolsCard = document.createElement("div");
+    toolsCard.className = "settings-card settings-toggle-card";
+    const top = toggleRow("External Agent Tools", externalToolsEnabled, (v) => {
+      externalToolsEnabled = v;
+      localStorage.setItem("wcode.externalTools", v ? "1" : "0");
+    });
+    const note = document.createElement("div");
+    note.className = "settings-card-note";
+    note.textContent =
+      "Allows external coding agents and ACP providers to connect to wcode workspaces, read open buffers, and propose inline diffs.";
+    toolsCard.append(top, note);
+    scroll.append(toolsCard);
+  };
+
+  const renderProviderDetailPane = (scroll: HTMLElement, current: ProviderProfile) => {
+    const card = document.createElement("div");
+    card.className = "settings-card settings-form-card";
+
+    card.append(textRow("Display Name", current.name, (v) => { current.name = v; }));
+
+    const kindRow = document.createElement("div");
+    kindRow.className = "form-row";
+    kindRow.innerHTML = `<label>Protocol</label>`;
+    const kField = document.createElement("div");
+    kField.className = "field";
+    const sel = document.createElement("select");
+    sel.className = "input-box";
+    for (const k of [
+      { v: "acp", l: "ACP v1 (stdio JSON-RPC)" },
+      { v: "openai", l: "OpenAI-Compatible (HTTP/SSE)" },
+      { v: "gemini", l: "Gemini REST (HTTP/SSE)" },
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = k.v;
+      opt.textContent = k.l;
+      if (current.kind === k.v) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.onchange = () => {
+      current.kind = sel.value as ProviderKind;
+      render();
+    };
+    kField.append(sel);
+    kindRow.append(kField);
+    card.append(kindRow);
+
+    if (current.kind === "acp") {
+      card.append(
+        textRow("Command", current.command, (v) => { current.command = v; }, "agy"),
+        textRow("Args", current.args.join(" "), (v) => {
+          current.args = v.trim() ? v.trim().split(/\s+/) : [];
+        }, "acp"),
+        textRow("Environment", formatEnv(current.env), (v) => {
+          current.env = parseEnv(v);
+        }, "KEY=VALUE"),
+      );
+    } else {
+      card.append(
+        textRow("Base URL", current.baseUrl, (v) => { current.baseUrl = v; }),
+        textRow("Model", current.model, (v) => { current.model = v; }),
+        textRow("API Key", current.apiKey, (v) => { current.apiKey = v; }, "Optional", "password"),
+        textRow("API Key Env Var", current.apiKeyEnv, (v) => { current.apiKeyEnv = v; }),
+      );
+    }
+
+    scroll.append(card);
+
+    const actions = document.createElement("div");
+    actions.className = "settings-action-row";
+    actions.style.justifyContent = "space-between";
+
+    if (profiles.length > 1) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn-pill-sm danger";
+      del.textContent = "Delete Provider";
+      del.onclick = () => {
+        const idx = profiles.findIndex((p) => p.id === current.id);
+        if (idx >= 0) profiles.splice(idx, 1);
+        navigate({ section: "intelligence" });
+      };
+      actions.append(del);
+    } else {
+      actions.append(document.createElement("span"));
+    }
+
+    const setActive = document.createElement("button");
+    setActive.type = "button";
+    const isAct = state.config.activeProviderId === current.id;
+    setActive.className = "btn-pill-sm" + (isAct ? "" : " primary");
+    setActive.textContent = isAct ? "Active Provider" : "Set as Active";
+    setActive.disabled = isAct;
+    setActive.onclick = () => {
+      state.config.activeProviderId = current.id;
+      render();
+    };
+    actions.append(setActive);
+    scroll.append(actions);
+  };
+
+  const renderThemesPane = (scroll: HTMLElement) => {
+    const scheme = getColorScheme();
+    const isLight = scheme === "light";
+    const effective = resolveEffectiveColors(state.config.appearance, scheme, state.config.appearance.themePreset);
 
     const preview = document.createElement("pre");
     preview.className = "preview-code";
     preview.innerHTML = `<span style="color:var(--syn-comment)">// wcode workspace configuration</span>\n<span style="color:var(--syn-keyword)">final class</span> <span style="color:var(--syn-type)">Workspace</span> {\n    <span style="color:var(--syn-keyword)">let</span> <span style="color:var(--syn-ident)">name</span> = <span style="color:var(--syn-string)">"wcode"</span>\n}`;
-    body.append(preview);
+    scroll.append(preview);
 
-    const seg = document.createElement("div");
-    seg.className = "segmented";
-    for (const id of ["theme", "fonts", "editor"] as const) {
+    const topCard = document.createElement("div");
+    topCard.className = "settings-card settings-form-card";
+    const modeRow = document.createElement("div");
+    modeRow.className = "form-row";
+    modeRow.innerHTML = `<label>Appearance Mode</label>`;
+    const mField = document.createElement("div");
+    mField.className = "field";
+    const modeGroup = document.createElement("div");
+    modeGroup.className = "choice-group";
+    for (const m of [
+      { id: "system" as ColorSchemePref, label: "System" },
+      { id: "light" as ColorSchemePref, label: "Light" },
+      { id: "dark" as ColorSchemePref, label: "Dark" },
+    ]) {
       const b = document.createElement("button");
-      b.className = tab === id ? "active" : "";
-      b.textContent = id[0].toUpperCase() + id.slice(1);
+      b.type = "button";
+      b.className = "choice-btn" + (state.config.appearance.colorScheme === m.id ? " active" : "");
+      b.textContent = m.label;
       b.onclick = () => {
-        tab = id;
+        setColorSchemePref(m.id);
         render();
       };
-      seg.append(b);
+      modeGroup.append(b);
     }
-    body.append(seg);
+    mField.append(modeGroup);
+    modeRow.append(mField);
+    topCard.append(modeRow);
+    scroll.append(topCard);
 
-    const pane = document.createElement("div");
-    pane.className = "appearance-tab-pane";
-
-    if (tab === "theme") {
-      const scheme = getColorScheme();
-      const isLight = scheme === "light";
-
-      const modeRow = document.createElement("div");
-      modeRow.className = "form-row";
-      modeRow.innerHTML = `<label>Appearance Mode</label>`;
-      const mField = document.createElement("div");
-      mField.className = "field";
-      const modeGroup = document.createElement("div");
-      modeGroup.className = "glass-choice-group";
-      for (const m of ["dark", "light"] as const) {
-        const b = document.createElement("button");
-        b.className = "glass-choice-btn" + (scheme === m ? " active" : "");
-        b.innerHTML = `${m === "dark" ? icons.moon() : icons.sun()}<span>${m === "dark" ? "Dark" : "Light"}</span>`;
-        b.onclick = () => {
-          setColorScheme(m);
-          applyAppearanceVars();
-          render();
-        };
-        modeGroup.append(b);
-      }
-      mField.append(modeGroup);
-      modeRow.append(mField);
-      pane.append(modeRow);
-
-      const grid = document.createElement("div");
-      grid.className = "preset-grid";
-      for (const preset of THEME_PRESETS) {
-        const card = document.createElement("button");
-        const isMatch =
-          state.config.appearance.themePreset === preset.id ||
-          (preset.id === "xcode" && state.config.appearance.themePreset === "obsidian");
-        const bg = isLight ? preset.lightBg : preset.bg;
-        const bars = isLight ? preset.lightBars : preset.bars;
-        const label = isLight ? preset.lightLabel : preset.label;
-        card.className = "preset-card" + (isMatch ? " active" : "");
-        card.innerHTML = `<div class="preset-swatch" style="background:${bg};border:1px solid ${isLight ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.06)"}">
-          <div class="preset-bar" style="width:55%;background:${bars[0]}"></div>
-          <div class="preset-bar" style="width:82%;background:${bars[1]}"></div>
-          <div class="preset-bar" style="width:40%;background:${bars[2]}"></div>
-        </div><span style="font-size:11.5px">${label}</span>`;
-        card.onclick = () => {
-          state.config.appearance.themePreset = preset.id;
-          applyAppearanceVars();
-          render();
-        };
-        grid.append(card);
-      }
-      pane.append(grid);
-
-      pane.append(
-        sliderRow(
-          "Text Intensity",
-          state.config.appearance.textIntensity,
-          0.25,
-          1,
-          0.02,
-          (v) => {
-            state.config.appearance.textIntensity = v;
-            applyAppearanceVars();
-          },
-          (v) => `${Math.round(v * 100)}%`,
-        ),
-        sliderRow(
-          "Background Intensity",
-          state.config.appearance.backgroundIntensity,
-          0.2,
-          1,
-          0.02,
-          (v) => {
-            state.config.appearance.backgroundIntensity = v;
-            applyAppearanceVars();
-          },
-          (v) => `${Math.round(v * 100)}%`,
-        ),
-      );
-
-      const glassRow = document.createElement("div");
-      glassRow.className = "form-row";
-      glassRow.innerHTML = `<label>Window Glass</label>`;
-      const gField = document.createElement("div");
-      gField.className = "field";
-      const glassGroup = document.createElement("div");
-      glassGroup.className = "glass-choice-group";
-      for (const mode of ["acrylic", "mica"] as const) {
-        const b = document.createElement("button");
-        b.className = "glass-choice-btn" + (state.config.appearance.glassMode === mode ? " active" : "");
-        b.textContent = mode === "acrylic" ? "Acrylic" : "Mica";
-        b.onclick = async () => {
-          state.config.appearance.glassMode = mode;
-          await api.setGlassMode(mode).catch(() => {});
-          render();
-        };
-        glassGroup.append(b);
-      }
-      gField.append(glassGroup);
-      glassRow.append(gField);
-      pane.append(glassRow);
-    }
-
-    if (tab === "fonts") {
-      const fam = textRow("Font Family", state.config.appearance.fontFamily, (v) => {
-        state.config.appearance.fontFamily = v;
+    const grid = document.createElement("div");
+    grid.className = "preset-grid";
+    for (const preset of THEME_PRESETS) {
+      const card = document.createElement("button");
+      card.type = "button";
+      const isMatch =
+        state.config.appearance.themePreset === preset.id ||
+        (preset.id === "xcode" && state.config.appearance.themePreset === "obsidian");
+      const pal = isLight ? preset.light : preset.dark;
+      card.className = "preset-card" + (isMatch ? " active" : "");
+      card.innerHTML = `<div class="preset-swatch" style="background:${pal.editorBg};border:1px solid ${isLight ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.08)"}">
+        <div class="preset-bar" style="width:55%;background:${pal.syntax.keyword}"></div>
+        <div class="preset-bar" style="width:82%;background:${pal.syntax.type}"></div>
+        <div class="preset-bar" style="width:44%;background:${pal.syntax.string}"></div>
+      </div><span>${isLight ? preset.lightLabel : preset.darkLabel}</span>`;
+      card.onclick = () => {
+        state.config.appearance.themePreset = preset.id;
         applyAppearanceVars();
-        onFontChanged?.();
-        syncFontChips();
-      });
-      const chipsRow = document.createElement("div");
-      chipsRow.className = "form-row font-preset-row";
-      chipsRow.innerHTML = `<label></label>`;
-      const chipsField = document.createElement("div");
-      chipsField.className = "field font-preset-chips";
-      const chipBtns: HTMLButtonElement[] = [];
-      const syncFontChips = () => {
-        const current = state.config.appearance.fontFamily.toLowerCase();
-        for (let i = 0; i < FONT_PRESETS.length; i++) {
-          const match = current.includes(FONT_PRESETS[i].label.toLowerCase());
-          chipBtns[i].classList.toggle("active", match);
-        }
+        render();
       };
-      for (const preset of FONT_PRESETS) {
-        const chip = document.createElement("button");
-        chip.className = "font-preset-chip";
-        chip.textContent = preset.label;
-        chip.onclick = () => {
-          state.config.appearance.fontFamily = preset.value;
-          const inp = fam.querySelector("input");
-          if (inp) inp.value = preset.value;
-          applyAppearanceVars();
-          onFontChanged?.();
-          syncFontChips();
-        };
-        chipBtns.push(chip);
-        chipsField.append(chip);
-      }
-      syncFontChips();
-      chipsRow.append(chipsField);
+      grid.append(card);
+    }
+    scroll.append(grid);
 
-      const size = sliderRow(
-        "Font Size",
-        state.config.appearance.fontSize,
-        10,
-        22,
-        1,
-        (v) => {
-          state.config.appearance.fontSize = Math.round(v);
-          applyAppearanceVars();
-          onFontChanged?.();
-        },
-        (v) => `${Math.round(v)}px`,
-      );
-      const lh = sliderRow("Line Height", state.config.appearance.lineHeight, 1.2, 2.0, 0.05, (v) => {
-        state.config.appearance.lineHeight = Number(v.toFixed(2));
+    const tuneCard = document.createElement("div");
+    tuneCard.className = "settings-card settings-form-card";
+    tuneCard.append(
+      sliderRow(
+        "Foreground Intensity",
+        state.config.appearance.textIntensity,
+        0, 1, 0.02,
+        (v) => { state.config.appearance.textIntensity = v; applyAppearanceVars(); },
+        (v) => `${Math.round(v * 100)}%`,
+      ),
+      sliderRow(
+        "Background Intensity",
+        state.config.appearance.backgroundIntensity,
+        0, 1, 0.02,
+        (v) => { state.config.appearance.backgroundIntensity = v; applyAppearanceVars(); },
+        (v) => `${Math.round(v * 100)}%`,
+      ),
+      colorRow(
+        "Foreground Color",
+        state.config.appearance.fgColorOverride || effective.fgPrimary,
+        Boolean(state.config.appearance.fgColorOverride),
+        (hex) => { state.config.appearance.fgColorOverride = hex; applyAppearanceVars(); },
+        () => { state.config.appearance.fgColorOverride = null; applyAppearanceVars(); render(); },
+      ),
+      colorRow(
+        "Background Color",
+        state.config.appearance.bgColorOverride || effective.editorBg,
+        Boolean(state.config.appearance.bgColorOverride),
+        (hex) => { state.config.appearance.bgColorOverride = hex; applyAppearanceVars(); },
+        () => { state.config.appearance.bgColorOverride = null; applyAppearanceVars(); render(); },
+      ),
+      toggleRow("Background Gradient", state.config.appearance.bgGradient, (v) => {
+        state.config.appearance.bgGradient = v;
         applyAppearanceVars();
-        onFontChanged?.();
-      });
-      const lig = toggleRow("Font Ligatures", state.config.appearance.ligatures, (v) => {
+      }),
+    );
+
+    const tokHeader = document.createElement("div");
+    tokHeader.className = "form-row";
+    tokHeader.innerHTML = `<label>Syntax Tokens</label>`;
+    const tokField = document.createElement("div");
+    tokField.className = "field";
+    const tokToggle = document.createElement("button");
+    tokToggle.type = "button";
+    tokToggle.className = "btn-pill-sm";
+    tokToggle.textContent = showTokenEditor ? "Hide Colors" : "Customize All Colors";
+    tokToggle.onclick = () => { showTokenEditor = !showTokenEditor; render(); };
+    const resetAll = document.createElement("button");
+    resetAll.type = "button";
+    resetAll.className = "btn-pill-sm";
+    resetAll.textContent = "Reset";
+    resetAll.onclick = () => {
+      state.config.appearance.tokenOverrides = {};
+      state.config.appearance.fgColorOverride = null;
+      state.config.appearance.bgColorOverride = null;
+      applyAppearanceVars();
+      render();
+    };
+    tokField.append(tokToggle, resetAll);
+    tokHeader.append(tokField);
+    tuneCard.append(tokHeader);
+    scroll.append(tuneCard);
+
+    if (showTokenEditor) {
+      const tokGrid = document.createElement("div");
+      tokGrid.className = "token-override-grid";
+      for (const { key, label } of SYNTAX_TOKEN_LABELS) {
+        const row = document.createElement("div");
+        row.className = "token-row";
+        const name = document.createElement("span");
+        name.className = "tok-name";
+        name.textContent = label;
+        const locked = Boolean(state.config.appearance.tokenOverrides[key]);
+        const well = document.createElement("input");
+        well.type = "color";
+        well.className = "color-well";
+        well.value = normalizeHex(state.config.appearance.tokenOverrides[key] || effective.syntax[key]);
+        well.oninput = () => {
+          state.config.appearance.tokenOverrides[key] = well.value;
+          applyAppearanceVars();
+        };
+        const lockBtn = document.createElement("button");
+        lockBtn.type = "button";
+        lockBtn.className = "btn-pill-sm";
+        lockBtn.style.height = "20px";
+        lockBtn.style.padding = "0 6px";
+        lockBtn.style.fontSize = "10px";
+        lockBtn.textContent = locked ? "Reset" : "Auto";
+        lockBtn.onclick = () => {
+          if (locked) delete state.config.appearance.tokenOverrides[key];
+          else state.config.appearance.tokenOverrides[key] = well.value;
+          applyAppearanceVars();
+          render();
+        };
+        row.append(name, well, lockBtn);
+        tokGrid.append(row);
+      }
+      scroll.append(tokGrid);
+    }
+  };
+
+  const renderEditingPane = (scroll: HTMLElement) => {
+    const behaviorCard = document.createElement("div");
+    behaviorCard.className = "settings-card settings-form-card";
+    behaviorCard.append(
+      toggleRow("Quiet Inline Diagnostics", state.config.appearance.quietDiagnostics, (v) => {
+        state.config.appearance.quietDiagnostics = v;
+        onEditorPrefsChanged?.();
+      }),
+      toggleRow("Line Wrapping", state.config.appearance.lineWrapping, (v) => {
+        state.config.appearance.lineWrapping = v;
+        onEditorPrefsChanged?.();
+      }),
+      toggleRow("Font Ligatures", state.config.appearance.ligatures, (v) => {
         state.config.appearance.ligatures = v;
         applyAppearanceVars();
         onFontChanged?.();
-      });
-      pane.append(fam, chipsRow, size, lh, lig);
+      }),
+    );
+    scroll.append(behaviorCard);
+
+    scroll.append(sectionHeading("Code Font"));
+    const codeCard = document.createElement("div");
+    codeCard.className = "settings-card settings-form-card";
+    const codeFam = textRow("Font Family", state.config.appearance.fontFamily, (v) => {
+      state.config.appearance.fontFamily = v;
+      applyAppearanceVars();
+      onFontChanged?.();
+    });
+    codeCard.append(
+      codeFam,
+      presetChipsRow(MONO_PRESETS, state.config.appearance.fontFamily, (val) => {
+        state.config.appearance.fontFamily = val;
+        applyAppearanceVars();
+        onFontChanged?.();
+        render();
+      }),
+      sliderRow(
+        "Code Size", state.config.appearance.fontSize, 10, 22, 1,
+        (v) => { state.config.appearance.fontSize = Math.round(v); applyAppearanceVars(); onFontChanged?.(); },
+        (v) => `${Math.round(v)}px`,
+      ),
+      sliderRow(
+        "Line Height", state.config.appearance.lineHeight, 1.2, 2.0, 0.05,
+        (v) => { state.config.appearance.lineHeight = Number(v.toFixed(2)); applyAppearanceVars(); onFontChanged?.(); },
+        (v) => v.toFixed(2),
+      ),
+    );
+    scroll.append(codeCard);
+
+    scroll.append(sectionHeading("Prose & Console Fonts"));
+    const otherCard = document.createElement("div");
+    otherCard.className = "settings-card settings-form-card";
+    otherCard.append(
+      textRow("Prose Family", state.config.appearance.proseFontFamily, (v) => {
+        state.config.appearance.proseFontFamily = v;
+        applyAppearanceVars();
+      }),
+      presetChipsRow(PROSE_PRESETS, state.config.appearance.proseFontFamily, (val) => {
+        state.config.appearance.proseFontFamily = val;
+        applyAppearanceVars();
+        render();
+      }),
+      sliderRow(
+        "Prose Size", state.config.appearance.proseFontSize, 11, 20, 1,
+        (v) => { state.config.appearance.proseFontSize = Math.round(v); applyAppearanceVars(); },
+        (v) => `${Math.round(v)}px`,
+      ),
+      sliderRow(
+        "Console Size", state.config.appearance.consoleFontSize, 10, 18, 1,
+        (v) => { state.config.appearance.consoleFontSize = Math.round(v); applyAppearanceVars(); },
+        (v) => `${Math.round(v)}px`,
+      ),
+    );
+    scroll.append(otherCard);
+  };
+
+  const renderGeneralPane = (scroll: HTMLElement) => {
+    const card = document.createElement("div");
+    card.className = "settings-card settings-form-card";
+    card.append(
+      textRow("Run / Build Command", state.config.runCommand, (v) => {
+        state.config.runCommand = v;
+      }),
+      toggleRow("Open Debug Area on Run", state.config.appearance.autoOpenDebug, (v) => {
+        state.config.appearance.autoOpenDebug = v;
+      }),
+    );
+
+    const glassRow = document.createElement("div");
+    glassRow.className = "form-row";
+    glassRow.innerHTML = `<label>Window Glass</label>`;
+    const gField = document.createElement("div");
+    gField.className = "field";
+    const glassGroup = document.createElement("div");
+    glassGroup.className = "choice-group";
+    for (const mode of ["acrylic", "mica"] as const) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "choice-btn" + (state.config.appearance.glassMode === mode ? " active" : "");
+      b.textContent = mode === "acrylic" ? "Acrylic" : "Mica";
+      b.onclick = async () => {
+        state.config.appearance.glassMode = mode;
+        await api.setGlassMode(mode).catch(() => {});
+        render();
+      };
+      glassGroup.append(b);
     }
+    gField.append(glassGroup);
+    glassRow.append(gField);
+    card.append(glassRow);
+    scroll.append(card);
 
-    if (tab === "editor") {
-      pane.append(
-        toggleRow("Quiet Inline Diagnostics", state.config.appearance.quietDiagnostics, (v) => {
-          state.config.appearance.quietDiagnostics = v;
-          onQuietChanged(v);
-        }),
-        textRow("Run / Build Command", state.config.runCommand, (v) => {
-          state.config.runCommand = v;
-        }),
-      );
+    const tbCard = document.createElement("div");
+    tbCard.className = "settings-card settings-form-card";
+    const tbRow = document.createElement("div");
+    tbRow.className = "form-row";
+    tbRow.innerHTML = `<label>Toolbar Layout</label>`;
+    const tbBtn = document.createElement("button");
+    tbBtn.type = "button";
+    tbBtn.className = "btn-pill-sm";
+    tbBtn.textContent = "Customize Toolbar…";
+    tbBtn.onclick = () => openCustomizeToolbarModal();
+    const tbField = document.createElement("div");
+    tbField.className = "field";
+    tbField.append(tbBtn);
+    tbRow.append(tbField);
+    tbCard.append(tbRow);
+    scroll.append(tbCard);
+  };
+
+  const renderShortcutsPane = (scroll: HTMLElement) => {
+    const rows = [
+      ["Open Folder", "Ctrl+O"],
+      ["Toggle Left Sidebar", "Ctrl+0"],
+      ["Toggle Right Inspector", "Ctrl+Alt+0"],
+      ["Toggle Debug Area", "Ctrl+Shift+Y"],
+      ["Settings", "Ctrl+,"],
+      ["Project Navigator", "Ctrl+1"],
+      ["Source Control Navigator", "Ctrl+2"],
+      ["Find Navigator", "Ctrl+4"],
+      ["Issues Navigator", "Ctrl+5"],
+    ];
+    const card = document.createElement("div");
+    card.className = "settings-card settings-list-card";
+    for (const [label, keys] of rows) {
+      const r = document.createElement("div");
+      r.className = "settings-shortcut-row";
+      r.innerHTML = `<span>${label}</span><kbd>${keys}</kbd>`;
+      card.append(r);
     }
-
-    body.append(pane);
-    modal.append(body);
-
-    const foot = document.createElement("div");
-    foot.className = "modal-foot";
-    const done = document.createElement("button");
-    done.className = "btn-pill-sm primary";
-    done.textContent = "Done";
-    done.onclick = async () => {
-      await api.saveConfig(state.config).catch(() => {});
-      notify();
-      backdrop.remove();
-    };
-    foot.append(done);
-    modal.append(foot);
+    scroll.append(card);
   };
 
   render();
   document.body.append(backdrop);
+}
+
+function escapeHtmlLocal(str: string): string {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 export function openCustomizeToolbarModal(): void {
@@ -277,7 +717,8 @@ export function openCustomizeToolbarModal(): void {
     head.className = "modal-head";
     head.innerHTML = `<h2>Customize Toolbar</h2>`;
     const closeX = document.createElement("button");
-    closeX.className = "sidebar-icon-tab";
+    closeX.type = "button";
+    closeX.className = "mini-icon-btn";
     closeX.innerHTML = icons.close();
     closeX.onclick = () => backdrop.remove();
     head.append(closeX);
@@ -287,9 +728,9 @@ export function openCustomizeToolbarModal(): void {
     body.className = "modal-body";
 
     const hint = document.createElement("p");
-    hint.style.color = "var(--fg-muted)";
-    hint.style.fontSize = "11.5px";
-    hint.textContent = "Toggle items and reorder the active toolbar strip below.";
+    hint.style.color = "var(--fg-secondary)";
+    hint.style.fontSize = "12px";
+    hint.textContent = "Toggle toolbar items and drag chips below to change order.";
     body.append(hint);
 
     const grid = document.createElement("div");
@@ -297,6 +738,7 @@ export function openCustomizeToolbarModal(): void {
     for (const def of TOOLBAR_CATALOG) {
       const enabled = state.config.toolbarItems.includes(def.id);
       const card = document.createElement("button");
+      card.type = "button";
       card.className = "tb-item-card" + (enabled ? " active" : "");
       card.innerHTML = `${def.icon()}<span>${def.label}</span>`;
       card.onclick = () => {
@@ -314,7 +756,7 @@ export function openCustomizeToolbarModal(): void {
 
     const orderLbl = document.createElement("div");
     orderLbl.className = "inspector-label";
-    orderLbl.textContent = "Active Order (drag to reorder)";
+    orderLbl.textContent = "Active Order";
     body.append(orderLbl);
 
     const order = document.createElement("div");
@@ -344,19 +786,14 @@ export function openCustomizeToolbarModal(): void {
       chip.ondragstart = (e) => {
         dragFromIdx = idx;
         chip.classList.add("dragging");
-        if (e.dataTransfer) {
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", String(idx));
-        }
+        e.dataTransfer?.setData("text/plain", String(idx));
       };
       chip.ondragover = (e) => {
         e.preventDefault();
         if (dragFromIdx === null || dragFromIdx === idx) return;
         chip.classList.add("drag-over");
       };
-      chip.ondragleave = () => {
-        chip.classList.remove("drag-over");
-      };
+      chip.ondragleave = () => chip.classList.remove("drag-over");
       chip.ondrop = (e) => {
         e.preventDefault();
         chip.classList.remove("drag-over");
@@ -379,213 +816,28 @@ export function openCustomizeToolbarModal(): void {
       order.append(chip);
     });
     body.append(order);
-
     modal.append(body);
 
     const foot = document.createElement("div");
     foot.className = "modal-foot";
     const reset = document.createElement("button");
-    reset.className = "btn-pill-sm btn-secondary";
+    reset.type = "button";
+    reset.className = "btn-pill-sm";
     reset.textContent = "Reset Default";
     reset.onclick = () => {
-      state.config.toolbarItems = [...DEFAULT_CONFIG.toolbarItems];
+      state.config.toolbarItems = [...DEFAULT_TOOLBAR_ORDER];
       notify();
       render();
     };
     const done = document.createElement("button");
-    done.className = "btn-pill-sm btn-primary-strong";
+    done.type = "button";
+    done.className = "btn-pill-sm primary";
     done.textContent = "Done";
     done.onclick = async () => {
       await api.saveConfig(state.config).catch(() => {});
       backdrop.remove();
     };
     foot.append(reset, done);
-    modal.append(foot);
-  };
-
-  render();
-  document.body.append(backdrop);
-}
-
-export function openProvidersModal(): void {
-  const profiles: ProviderProfile[] = structuredClone(state.config.providers);
-  let selectedId = state.config.activeProviderId || profiles[0]?.id || "";
-
-  const backdrop = makeBackdrop();
-  const modal = document.createElement("div");
-  modal.className = "modal";
-  modal.style.width = "760px";
-  backdrop.append(modal);
-
-  const render = () => {
-    modal.innerHTML = "";
-    const head = document.createElement("div");
-    head.className = "modal-head";
-    head.innerHTML = `<h2>Agent Providers</h2>`;
-    const closeX = document.createElement("button");
-    closeX.className = "sidebar-icon-tab";
-    closeX.innerHTML = icons.close();
-    closeX.onclick = () => backdrop.remove();
-    head.append(closeX);
-    modal.append(head);
-
-    const body = document.createElement("div");
-    body.className = "modal-body";
-    body.style.flexDirection = "row";
-    body.style.padding = "0";
-    body.style.gap = "0";
-
-    const listCol = document.createElement("div");
-    listCol.style.width = "210px";
-    listCol.style.borderRight = "1px solid var(--hairline)";
-    listCol.style.padding = "10px";
-    listCol.style.display = "flex";
-    listCol.style.flexDirection = "column";
-    listCol.style.gap = "4px";
-    listCol.style.flexShrink = "0";
-
-    for (const p of profiles) {
-      const btn = document.createElement("button");
-      btn.className = "popover-item" + (p.id === selectedId ? " active" : "");
-      btn.innerHTML = `<div style="flex:1;min-width:0;display:flex;flex-direction:column"><span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeText(p.name)}</span><span style="font-size:10px;color:var(--fg-muted)">${p.kind.toUpperCase()}</span></div>`;
-      btn.onclick = () => {
-        selectedId = p.id;
-        render();
-      };
-      listCol.append(btn);
-    }
-
-    const addBtn = document.createElement("button");
-    addBtn.className = "btn-pill-sm";
-    addBtn.style.marginTop = "8px";
-    addBtn.style.justifyContent = "center";
-    addBtn.innerHTML = `${icons.plus()}<span>Add Profile</span>`;
-    addBtn.onclick = () => {
-      const id = `custom-${Date.now()}`;
-      profiles.push({
-        id,
-        name: "Custom Provider",
-        kind: "openai",
-        command: "",
-        args: [],
-        env: {},
-        baseUrl: "http://localhost:11434/v1",
-        model: "",
-        apiKey: "",
-        apiKeyEnv: "",
-      });
-      selectedId = id;
-      render();
-    };
-    listCol.append(addBtn);
-
-    const formCol = document.createElement("div");
-    formCol.style.flex = "1";
-    formCol.style.padding = "16px";
-    formCol.style.display = "flex";
-    formCol.style.flexDirection = "column";
-    formCol.style.gap = "10px";
-    formCol.style.overflowY = "auto";
-
-    const current = profiles.find((p) => p.id === selectedId);
-    if (current) {
-      formCol.append(
-        textRow("Display Name", current.name, (v) => { current.name = v; }),
-      );
-
-      const kindRow = document.createElement("div");
-      kindRow.className = "form-row";
-      kindRow.innerHTML = `<label>Protocol</label>`;
-      const kField = document.createElement("div");
-      kField.className = "field";
-      const sel = document.createElement("select");
-      sel.className = "input-box";
-      for (const k of [
-        { v: "acp", l: "ACP v1 (stdio JSON-RPC)" },
-        { v: "openai", l: "OpenAI-Compatible (HTTP/SSE)" },
-        { v: "gemini", l: "Gemini REST (HTTP/SSE)" },
-      ] as const) {
-        const opt = document.createElement("option");
-        opt.value = k.v;
-        opt.textContent = k.l;
-        if (current.kind === k.v) opt.selected = true;
-        sel.append(opt);
-      }
-      sel.onchange = () => {
-        current.kind = sel.value as ProviderKind;
-        render();
-      };
-      kField.append(sel);
-      kindRow.append(kField);
-      formCol.append(kindRow);
-
-      if (current.kind === "acp") {
-        formCol.append(
-          textRow("Command", current.command, (v) => { current.command = v; }, "agy"),
-          textRow("Args (space-sep)", current.args.join(" "), (v) => {
-            current.args = v.trim() ? v.trim().split(/\s+/) : [];
-          }, "acp"),
-          textRow("Env (KEY=VAL,...)", formatEnv(current.env), (v) => {
-            current.env = parseEnv(v);
-          }, "MY_VAR=value"),
-        );
-      } else {
-        formCol.append(
-          textRow(
-            "Base URL",
-            current.baseUrl,
-            (v) => { current.baseUrl = v; },
-            current.kind === "gemini"
-              ? "https://generativelanguage.googleapis.com/v1beta"
-              : "http://localhost:11434/v1",
-          ),
-          textRow("Model", current.model, (v) => { current.model = v; }),
-          textRow("API Key (optional)", current.apiKey, (v) => { current.apiKey = v; }, "Leave empty to use env var", "password"),
-          textRow("API Key Env Var", current.apiKeyEnv, (v) => { current.apiKeyEnv = v; }, current.kind === "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY"),
-        );
-      }
-
-      if (profiles.length > 1) {
-        const delRow = document.createElement("div");
-        delRow.style.marginTop = "6px";
-        const del = document.createElement("button");
-        del.className = "btn-pill-sm";
-        del.style.color = "var(--diff-del-fg)";
-        del.textContent = "Delete Profile";
-        del.onclick = () => {
-          const idx = profiles.findIndex((p) => p.id === current.id);
-          if (idx >= 0) profiles.splice(idx, 1);
-          selectedId = profiles[0]?.id ?? "";
-          render();
-        };
-        delRow.append(del);
-        formCol.append(delRow);
-      }
-    }
-
-    body.append(listCol, formCol);
-    modal.append(body);
-
-    const foot = document.createElement("div");
-    foot.className = "modal-foot";
-    const cancel = document.createElement("button");
-    cancel.className = "btn-pill-sm";
-    cancel.textContent = "Cancel";
-    cancel.onclick = () => backdrop.remove();
-    const save = document.createElement("button");
-    save.className = "btn-pill-sm primary";
-    save.textContent = "Save Profiles";
-    save.onclick = async () => {
-      state.config.providers = profiles;
-      if (!profiles.some((p) => p.id === state.config.activeProviderId)) {
-        state.config.activeProviderId = profiles[0]?.id ?? "";
-      }
-      await api.saveConfig(state.config).catch(() => {});
-      await api.agentSwitchProvider().catch(() => {});
-      notify();
-      backdrop.remove();
-    };
-    foot.append(cancel, save);
     modal.append(foot);
   };
 
@@ -600,6 +852,35 @@ function makeBackdrop(): HTMLElement {
     if (e.target === backdrop) backdrop.remove();
   };
   return backdrop;
+}
+
+function sectionHeading(text: string): HTMLElement {
+  const h = document.createElement("div");
+  h.className = "font-group-title";
+  h.textContent = text;
+  return h;
+}
+
+function presetChipsRow(
+  presets: { label: string; value: string }[],
+  current: string,
+  onPick: (val: string) => void,
+): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "form-row";
+  row.innerHTML = `<label></label>`;
+  const field = document.createElement("div");
+  field.className = "field font-preset-chips";
+  for (const p of presets) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "font-preset-chip" + (current.toLowerCase().includes(p.label.toLowerCase()) ? " active" : "");
+    chip.textContent = p.label;
+    chip.onclick = () => onPick(p.value);
+    field.append(chip);
+  }
+  row.append(field);
+  return row;
 }
 
 function textRow(
@@ -633,7 +914,7 @@ function sliderRow(
   max: number,
   step: number,
   onChange: (v: number) => void,
-  format: (v: number) => string = (v) => String(v),
+  format: (v: number) => string,
 ): HTMLElement {
   const row = document.createElement("div");
   row.className = "form-row";
@@ -648,9 +929,10 @@ function sliderRow(
   input.step = String(step);
   input.value = String(value);
   const val = document.createElement("span");
-  val.style.width = "42px";
+  val.style.width = "46px";
   val.style.textAlign = "right";
   val.style.color = "var(--fg-secondary)";
+  val.style.fontFamily = "var(--font-mono)";
   val.style.fontVariantNumeric = "tabular-nums";
   val.textContent = format(value);
   input.oninput = () => {
@@ -659,6 +941,45 @@ function sliderRow(
     onChange(num);
   };
   field.append(input, val);
+  row.append(lbl, field);
+  return row;
+}
+
+function colorRow(
+  label: string,
+  value: string,
+  hasOverride: boolean,
+  onChange: (hex: string) => void,
+  onReset: () => void,
+): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "form-row";
+  const lbl = document.createElement("label");
+  lbl.textContent = label;
+  const field = document.createElement("div");
+  field.className = "field";
+  const well = document.createElement("input");
+  well.type = "color";
+  well.className = "color-well";
+  well.value = normalizeHex(value);
+  const hexSpan = document.createElement("span");
+  hexSpan.className = "mono";
+  hexSpan.style.fontSize = "11px";
+  hexSpan.style.color = "var(--fg-secondary)";
+  hexSpan.textContent = well.value.toUpperCase();
+  well.oninput = () => {
+    hexSpan.textContent = well.value.toUpperCase();
+    onChange(well.value);
+  };
+  field.append(well, hexSpan);
+  if (hasOverride) {
+    const rst = document.createElement("button");
+    rst.type = "button";
+    rst.className = "btn-pill-sm";
+    rst.textContent = "Reset";
+    rst.onclick = onReset;
+    field.append(rst);
+  }
   row.append(lbl, field);
   return row;
 }
@@ -690,6 +1011,12 @@ function toggleRow(label: string, checked: boolean, onChange: (v: boolean) => vo
   return row;
 }
 
+function normalizeHex(val: string): string {
+  const clean = val.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean;
+  return "#1e1e1e";
+}
+
 function formatEnv(env: Record<string, string>): string {
   return Object.entries(env)
     .map(([k, v]) => `${k}=${v}`)
@@ -706,8 +1033,4 @@ function parseEnv(raw: string): Record<string, string> {
     if (k) out[k] = v;
   }
   return out;
-}
-
-function escapeText(str: string): string {
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

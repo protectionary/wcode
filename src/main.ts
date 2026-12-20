@@ -4,204 +4,375 @@ import "./styles/components.css";
 
 import { extractFileBlocks } from "./diff";
 import { CodeEditor } from "./editor";
-import { fileIcon } from "./icons";
+import { fileIcon, icons } from "./icons";
 import { api } from "./ipc";
 import {
   activeConversation,
+  activeFileBuffer,
+  activePane,
+  activeTab,
   applyAppearanceVars,
   basename,
+  closePane,
+  closeTabInPane,
   createConversation,
+  cycleTabInActivePane,
+  defaultIndentForPath,
+  detectLineEnding,
+  getAllPaneIds,
   joinPath,
+  normalizeConfig,
   notify,
+  openTabInPane,
+  parseBuildDiagnostics,
+  persistBookmarks,
+  persistBreakpoints,
   resolveWorkspacePath,
+  splitPaneWithNode,
   state,
   subscribe,
+  togglePinTab,
 } from "./state";
-import type { AgentEvent, TranscriptItem } from "./types";
-import { closeAnyPopover, patchStreamingAssistantItem, refreshSlashMenu } from "./ui/agent";
-import { renderDiffCard } from "./ui/diff_card";
+import type {
+  AgentEvent,
+  Conversation,
+  DiagnosticItem,
+  EditorMode,
+  EditorPaneState,
+  InspectorTab,
+  NavigatorTab,
+  ReportItem,
+  SearchMatch,
+  SplitNode,
+  TerminalEvent,
+  TranscriptItem,
+} from "./types";
+import {
+  closeAnyPopover,
+  patchStreamingAssistantItem,
+  refreshSlashMenu,
+  type AgentCallbacks,
+} from "./ui/agent";
+import { renderDiffCard, type DiffCallbacks } from "./ui/diff_card";
 import { renderInspector } from "./ui/inspector";
+import { closeActiveMenu } from "./ui/menu";
 import {
   openAppearanceModal,
   openCustomizeToolbarModal,
   openProvidersModal,
 } from "./ui/modals";
-import { renderPlanPane } from "./ui/plan";
 import { renderSidebar } from "./ui/sidebar";
 import { renderStatusBar } from "./ui/statusbar";
-import { renderJumpBar, renderTabBar } from "./ui/tabs";
-import { appendTerminalLine, renderTerminalDrawer } from "./ui/terminal";
-import { renderToolbar, type ToolbarActions } from "./ui/toolbar";
+import { closeJumpPopup, renderJumpBar, renderTabBar, type TabsCallbacks } from "./ui/tabs";
+import { appendDebugLine, renderDebugArea, type DebugAreaCallbacks } from "./ui/terminal";
+import {
+  renderSidebarTopChrome,
+  renderToolbar,
+  type ToolbarActions,
+} from "./ui/toolbar";
 
 const root = document.getElementById("app")!;
-let editorHost: HTMLElement | null = null;
-let codeEditor: CodeEditor | null = null;
+const paneEditors = new Map<string, { host: HTMLElement; editor: CodeEditor }>();
+const liveDiagsByPath = new Map<string, DiagnosticItem[]>();
 let activeAssistantMsgId: Record<string, string> = {};
 let pendingPlanPromptConv = new Set<string>();
 let shellStartedFor: string | null = null;
-let lastFileError: { path: string; message: string } | null = null;
+let activeReport: ReportItem | null = null;
 
-function ensureEditor(): CodeEditor {
-  if (!editorHost) {
-    editorHost = document.createElement("div");
-    editorHost.className = "cm-host";
-  }
-  if (!codeEditor) {
-    codeEditor = new CodeEditor(editorHost, {
-      onChange: (path, content) => {
-        const tab = state.tabs.find((t) => t.path === path);
-        if (!tab) return;
-        tab.content = content;
-        const dirtyNow = content !== tab.savedContent;
-        if (tab.dirty !== dirtyNow) {
-          tab.dirty = dirtyNow;
-          renderChromeOnly();
+function getOrCreatePaneEditor(paneId: string): { host: HTMLElement; editor: CodeEditor } {
+  const existing = paneEditors.get(paneId);
+  if (existing) return existing;
+
+  const host = document.createElement("div");
+  host.className = "cm-host";
+
+  const editor = new CodeEditor(host, {
+    onChange: (path, content) => {
+      const buf = state.fileBuffers[path];
+      if (!buf) return;
+      buf.content = content;
+      const dirtyNow = content !== buf.savedContent;
+      if (buf.dirty !== dirtyNow) {
+        buf.dirty = dirtyNow;
+        refreshTabBarsOnly();
+      }
+      for (const [otherId, rec] of paneEditors.entries()) {
+        if (otherId !== paneId && rec.editor.getPath() === path) {
+          rec.editor.replaceContent(path, content);
         }
-      },
-      onSave: () => {
-        void saveActiveTab();
-      },
-      onCursor: (line, col) => {
-        state.cursor = { line, col };
-        const el = document.querySelector(".statusbar");
-        if (el) el.replaceWith(renderStatusBar(statusBarCallbacks));
-      },
-      onDiagnostics: (errors, warnings) => {
-        if (state.diagnostics.errors === errors && state.diagnostics.warnings === warnings) return;
-        state.diagnostics = { errors, warnings };
+      }
+    },
+    onSave: () => void saveActiveFile(),
+    onCursor: (line, col, sel) => {
+      state.cursor = { line, col };
+      state.selectionInfo = sel;
+      const sb = document.querySelector(".statusbar");
+      if (sb) sb.replaceWith(renderStatusBar(statusBarCallbacks));
+    },
+    onDiagnostics: (path, items) => {
+      liveDiagsByPath.set(path, items);
+      const merged: DiagnosticItem[] = [];
+      for (const list of liveDiagsByPath.values()) merged.push(...list);
+      const prevLen = state.liveDiagnostics.length;
+      state.liveDiagnostics = merged;
+      if (prevLen !== merged.length) {
         queueMicrotask(() => {
           const tb = document.querySelector(".toolbar");
           if (tb) tb.replaceWith(renderToolbar(toolbarActions));
         });
-      },
-    });
-    codeEditor.setQuietDiagnostics(state.config.appearance.quietDiagnostics);
-  }
-  return codeEditor;
+      }
+    },
+    onToggleBreakpoint: (path, line) => toggleBreakpoint(path, line),
+  });
+
+  editor.setQuietDiagnostics(state.config.appearance.quietDiagnostics);
+  editor.setLineWrapping(state.config.appearance.lineWrapping);
+  editor.setEscalatedDiagnostics(state.diagnosticsEscalated, state.buildDiagnostics);
+
+  const rec = { host, editor };
+  paneEditors.set(paneId, rec);
+  return rec;
 }
 
+function syncAllEditorsConfig(): void {
+  for (const { editor } of paneEditors.values()) {
+    editor.setQuietDiagnostics(state.config.appearance.quietDiagnostics);
+    editor.setLineWrapping(state.config.appearance.lineWrapping);
+    editor.setEscalatedDiagnostics(state.diagnosticsEscalated, state.buildDiagnostics);
+    editor.refreshMeasure();
+  }
+}
+
+function syncAllBreakpoints(): void {
+  for (const { editor } of paneEditors.values()) {
+    const path = editor.getPath();
+    if (!path) continue;
+    editor.setBreakpoints(
+      state.breakpoints
+        .filter((b) => b.path === path)
+        .map((b) => ({ line: b.line, enabled: b.enabled })),
+    );
+  }
+}
+
+function toggleBreakpoint(path: string, line: number): void {
+  const idx = state.breakpoints.findIndex((b) => b.path === path && b.line === line);
+  if (idx >= 0) {
+    state.breakpoints.splice(idx, 1);
+  } else {
+    state.breakpoints.push({ id: crypto.randomUUID(), path, line, enabled: true });
+  }
+  persistBreakpoints();
+  syncAllBreakpoints();
+  notify();
+}
+
+const debugCallbacks: DebugAreaCallbacks = {
+  onJumpToLocation: (path, line, col) => void openFile(path, { line, col }),
+};
+
+const statusBarCallbacks = {
+  onToggleDebug: () => void toggleDebugArea(),
+  onCheckoutBranch: (branch: string) => void checkoutBranch(branch),
+};
+
+const diffCallbacks: DiffCallbacks = {
+  onAccept: (item) => void acceptDiff(item),
+  onReject: (item) => void rejectDiff(item),
+  onOpenFile: (path) => void openFile(path),
+  onComment: (item, comment, target) => {
+    const conv = activeConversation();
+    const ref = target || basename(item.path || "file");
+    void sendAgentPrompt(conv.id, `Review comment on \`${item.path ?? "file"}\` (${ref}): ${comment}`);
+  },
+};
+
+const agentCallbacks: AgentCallbacks = {
+  onSend: (convId, prompt) => void sendAgentPrompt(convId, prompt),
+  onStop: (convId) => void stopAgent(convId),
+  onSwitchProvider: (convId, providerId) => void switchProvider(convId, providerId),
+  onManageProviders: () => openProvidersModal(),
+  onRequestCommands: (convId) => void requestProviderCommands(convId),
+  onPermission: (convId, item, optionId, label) => void answerPermission(convId, item, optionId, label),
+  onSavePlan: (convId) => void savePlanArtifact(convId),
+  onImplementPlan: (convId, approved) => void handlePlanDecision(convId, approved),
+  onJumpToConversation: (convId, split) => openConversation(convId, split),
+  diff: diffCallbacks,
+};
+
 const toolbarActions: ToolbarActions = {
-  onRunToggle: () => {
-    void runProjectTask();
-  },
-  onNewConversation: () => {
-    createAndFocusConversation();
-  },
-  onOpenFolder: () => {
-    void pickAndLoadWorkspace();
-  },
+  onRunToggle: () => void runProjectTask(),
+  onStopTask: () => void stopProjectTask(),
+  onNewConversation: () => createAndOpenConversation(false),
+  onJumpToWaitingConversation: () => jumpToNextWaitingConversation(),
+  onOpenFolder: () => void pickAndLoadWorkspace(),
   onOpenCustomize: () => openCustomizeToolbarModal(),
   onOpenAppearance: () =>
     openAppearanceModal(
-      (enabled) => {
-        codeEditor?.setQuietDiagnostics(enabled);
+      () => {
+        syncAllEditorsConfig();
         notify();
       },
-      () => codeEditor?.refreshMeasure(),
+      () => syncAllEditorsConfig(),
     ),
   onOpenProviders: () => openProvidersModal(),
   onHistoryBack: () => {
     if (state.navIndex <= 0) return;
     state.navIndex--;
     const target = state.navHistory[state.navIndex];
-    if (target) void openFile(target, false);
+    if (target) void openFile(target, { recordHistory: false });
   },
   onHistoryForward: () => {
     if (state.navIndex >= state.navHistory.length - 1) return;
     state.navIndex++;
     const target = state.navHistory[state.navIndex];
-    if (target) void openFile(target, false);
+    if (target) void openFile(target, { recordHistory: false });
   },
+  onSetEditorMode: (mode) => void setEditorMode(mode),
+  onSetWorkspaceTheme: (presetId) => void setWorkspaceTheme(presetId),
+  onToggleLineWrap: () => void toggleEditorOption("lineWrapping"),
+  onToggleQuietDiagnostics: () => void toggleEditorOption("quietDiagnostics"),
+  onToggleLigatures: () => void toggleEditorOption("ligatures"),
 };
 
-const statusBarCallbacks = {
-  onToggleTerminal: () => {
-    void toggleTerminal();
-  },
-  onCheckoutBranch: (branch: string) => {
-    void checkoutBranch(branch);
-  },
-};
-
-const diffCallbacks = {
-  onAccept: (item: TranscriptItem) => {
-    void acceptDiff(item);
-  },
-  onReject: (item: TranscriptItem) => {
-    void rejectDiff(item);
-  },
-  onOpenFile: (path: string) => {
-    void openFile(path);
-  },
-  onComment: (item: TranscriptItem, comment: string) => {
-    const fileLabel = item.path ?? "the file";
-    state.inspectorMode = "agent";
-    notify();
-    void sendAgentPrompt(`Review comment on \`${fileLabel}\`: ${comment}`);
-  },
-};
-
-const agentCallbacks = {
-  onSend: (prompt: string) => {
-    void sendAgentPrompt(prompt);
-  },
-  onStop: () => {
-    void stopAgent();
-  },
-  onSwitchProvider: (providerId: string) => {
-    void switchProvider(providerId);
-  },
-  onManageProviders: () => openProvidersModal(),
-  onRequestCommands: () => {
-    void requestProviderCommands();
-  },
-  onPermission: (item: TranscriptItem, optionId: string | null, label: string) => {
-    void answerPermission(item, optionId, label);
-  },
-  onOpenPlan: () => {
-    state.modeView = "plan";
+const tabsCallbacks: TabsCallbacks = {
+  onSelectTab: (paneId, tabId) => {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    pane.activeTabId = tabId;
+    state.activePaneId = paneId;
+    const t = pane.tabs.find((x) => x.id === tabId);
+    if (t?.kind === "conversation") {
+      state.activeConversationId = t.conversationId;
+      const conv = state.conversations.find((c) => c.id === t.conversationId);
+      if (conv) conv.unread = false;
+    } else if (t?.kind === "file") {
+      state.selectedPath = t.path;
+      if (state.inspectorTab === "history") void loadFileHistory(t.path);
+    }
+    state.editorMode = state.editorMode === "review" ? "canvas" : state.editorMode;
     notify();
   },
-  onImplementPlan: (approved: boolean) => {
-    void handlePlanDecision(approved);
+  onCloseTab: (paneId, tabId) => {
+    closeTabInPane(paneId, tabId);
+    cleanupOrphanEditors();
+    notify();
   },
-  diff: diffCallbacks,
+  onCloseOtherTabs: (paneId, tabId) => {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    pane.tabs = pane.tabs.filter((t) => t.id === tabId || t.pinned);
+    pane.activeTabId = tabId;
+    notify();
+  },
+  onPinTab: (paneId, tabId) => {
+    togglePinTab(paneId, tabId);
+    notify();
+  },
+  onSplitPane: (paneId, direction) => {
+    const src = state.panes[paneId];
+    const current = src?.tabs.find((t) => t.id === src.activeTabId);
+    const clonedTab = current
+      ? { ...current, id: `tab-${crypto.randomUUID().slice(0, 8)}`, pinned: false }
+      : undefined;
+    splitPaneWithNode(paneId, direction, clonedTab);
+    notify();
+  },
+  onClosePane: (paneId) => {
+    closePane(paneId);
+    cleanupOrphanEditors();
+    notify();
+  },
+  onReorderTab: (paneId, fromId, toId) => {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    const fi = pane.tabs.findIndex((t) => t.id === fromId);
+    const ti = pane.tabs.findIndex((t) => t.id === toId);
+    if (fi < 0 || ti < 0) return;
+    const [moved] = pane.tabs.splice(fi, 1);
+    pane.tabs.splice(ti, 0, moved);
+    notify();
+  },
+  onOpenFileFromJump: (paneId, path) => void openFile(path, { paneId }),
+  onJumpToSymbol: (paneId, line) => {
+    const rec = paneEditors.get(paneId);
+    rec?.editor.revealLine(line, 1);
+  },
 };
+
+function cleanupOrphanEditors(): void {
+  const valid = new Set(getAllPaneIds());
+  for (const [id, rec] of paneEditors.entries()) {
+    if (!valid.has(id)) {
+      rec.editor.destroy();
+      paneEditors.delete(id);
+    }
+  }
+}
 
 function renderShell(): void {
-  const prevEditorFocus = document.activeElement?.closest(".cm-editor") !== null;
-  const activeEl = document.activeElement as HTMLTextAreaElement | null;
-  const prevComposerFocus = activeEl?.id === "agent-composer-input";
-  const prevComposerPos = prevComposerFocus ? activeEl.selectionStart : null;
-  const prevSidebarW = document.documentElement.style.getPropertyValue("--sidebar-w");
-  const prevInspectorW = document.documentElement.style.getPropertyValue("--inspector-w");
-  if (prevSidebarW) document.documentElement.style.setProperty("--sidebar-w", prevSidebarW);
-  if (prevInspectorW) document.documentElement.style.setProperty("--inspector-w", prevInspectorW);
+  const activeEl = document.activeElement as HTMLElement | null;
+  const prevComposerId = activeEl?.id?.startsWith("agent-composer-") ? activeEl.id : null;
+  const prevComposerPos =
+    prevComposerId && activeEl instanceof HTMLTextAreaElement ? activeEl.selectionStart : null;
+  const prevEditorFocus = activeEl?.closest(".cm-editor") !== null;
 
-  // Detach CodeMirror host before rebuilding DOM so view state and undo history survive.
-  if (editorHost?.parentElement && root.contains(editorHost)) {
-    editorHost.parentElement.removeChild(editorHost);
+  for (const { host } of paneEditors.values()) {
+    if (host.parentElement && root.contains(host)) {
+      host.parentElement.removeChild(host);
+    }
   }
 
   const shell = document.createElement("div");
   shell.className = "shell";
 
-  const sidebar = renderSidebar({
-    onOpenFolder: () => void pickAndLoadWorkspace(),
-    onToggleDir: (path) => void toggleDir(path),
-    onOpenFile: (path) => void openFile(path),
-    onCreateFile: (dir) => void createNewFile(dir),
-    onNewConversation: () => createAndFocusConversation(),
-    onNewGroup: () => createNewGroup(),
-    onSelectConversation: (id) => {
-      state.activeConversationId = id;
-      const conv = activeConversation();
-      conv.unread = false;
-      state.inspectorOpen = true;
-      state.inspectorMode = "agent";
-      notify();
+  const sidebar = renderSidebar(
+    {
+      onOpenFolder: () => void pickAndLoadWorkspace(),
+      onToggleDir: (path) => void toggleDir(path),
+      onToggleShowIgnored: () => void toggleShowIgnored(),
+      onOpenFile: (path, line, col, split) => void openFile(path, { line, col, split }),
+      onCreateFile: (dir) => void createNewFile(dir),
+      onAddBookmarkForFile: (path) => {
+        state.bookmarks.unshift({
+          id: crypto.randomUUID(),
+          kind: "line",
+          label: `${basename(path)}:${state.cursor.line}`,
+          path,
+          line: state.cursor.line,
+        });
+        persistBookmarks();
+        state.sidebarOpen = true;
+        state.sidebarMode = "navigators";
+        state.navigatorTab = "bookmarks";
+        notify();
+      },
+      onRunSearch: (q) => void runWorkspaceSearch(q),
+      onRefreshGit: () => {
+        if (state.workspace) void refreshGit(state.workspace);
+      },
+      onOpenReview: () => void setEditorMode("review"),
+      onRunTests: () => void runProjectTask("npm test"),
+      onRunToggle: () => void runProjectTask(),
+      onStopTask: () => void stopProjectTask(),
+      onNewConversation: () => createAndOpenConversation(false),
+      onNewGroup: () => createNewGroup(),
+      onOpenConversation: (id, split) => openConversation(id, split),
+      onDeleteConversations: (ids) => deleteConversations(ids),
+      onMoveConversationsToGroup: (ids, group) => {
+        for (const id of ids) {
+          const c = state.conversations.find((x) => x.id === id);
+          if (c) {
+            c.group = group;
+            c.archived = false;
+          }
+        }
+        notify();
+      },
+      agent: agentCallbacks,
     },
-  });
+    state.sidebarOpen ? renderSidebarTopChrome(toolbarActions) : undefined,
+  );
 
   const leftResize = makeColResizer("sidebar");
 
@@ -210,84 +381,59 @@ function renderShell(): void {
 
   const centerCol = document.createElement("div");
   centerCol.className = "center-col";
-  centerCol.append(renderJumpBar());
-  centerCol.append(
-    renderTabBar({
-      onSelectTab: (path) => {
-        state.activeTabPath = path;
-        state.modeView = "code";
-        const tab = state.tabs.find((t) => t.path === path);
-        if (tab) ensureEditor().open(tab.path, tab.content);
-        notify();
-      },
-      onCloseTab: (path) => closeTab(path),
-    }),
-  );
 
-  const stage = document.createElement("div");
-  stage.className = "editor-stage";
-
-  if (state.modeView === "diff") {
-    stage.append(renderDiffReviewPane());
-  } else if (state.modeView === "plan") {
-    stage.append(renderPlanPane({
-      onSavePlan: () => void savePlanArtifact(),
-      onImplementPlan: (ok) => void handlePlanDecision(ok),
-    }));
+  const workspaceArea = document.createElement("div");
+  workspaceArea.className = "editor-workspace";
+  if (state.editorMode === "review") {
+    workspaceArea.append(renderReviewPane());
   } else {
-    const pane = document.createElement("div");
-    pane.className = "editor-pane";
-    if (lastFileError && !state.activeTabPath) {
-      const errBox = document.createElement("div");
-      errBox.className = "editor-error";
-      const title = document.createElement("div");
-      title.className = "editor-error-title";
-      title.textContent = "Unable to Open File";
-      const pathEl = document.createElement("div");
-      pathEl.className = "editor-error-path";
-      pathEl.textContent = lastFileError.path;
-      const msgEl = document.createElement("div");
-      msgEl.className = "editor-error-msg";
-      msgEl.textContent = lastFileError.message;
-      errBox.append(title, pathEl, msgEl);
-      pane.append(errBox);
-    } else if (state.activeTabPath) {
-      const ed = ensureEditor();
-      const tab = state.tabs.find((t) => t.path === state.activeTabPath);
-      if (tab && ed.getPath() !== tab.path) {
-        ed.open(tab.path, tab.content);
-      }
-      pane.append(editorHost!);
-      requestAnimationFrame(() => ed.refreshMeasure());
-    } else {
-      pane.append(renderWelcome());
-    }
-    stage.append(pane);
+    workspaceArea.append(renderSplitNode(state.splitRoot));
   }
 
-  centerCol.append(stage);
-
-  const termResize = makeRowResizer();
-  centerCol.append(termResize);
-  centerCol.append(renderTerminalDrawer());
+  centerCol.append(workspaceArea);
+  centerCol.append(makeDebugResizer());
+  centerCol.append(renderDebugArea(debugCallbacks));
 
   const rightResize = makeColResizer("inspector");
   const inspector = renderInspector({
-    agent: agentCallbacks,
+    onChangeIndentWidth: (path, width) => {
+      const buf = state.fileBuffers[path];
+      if (!buf) return;
+      buf.indentWidth = width;
+      for (const { editor } of paneEditors.values()) {
+        if (editor.getPath() === path) editor.setIndentWidth(width);
+      }
+      notify();
+    },
+    onLoadFileHistory: (path) => void loadFileHistory(path),
     onOpenAppearance: () => toolbarActions.onOpenAppearance(),
     onOpenProviders: () => openProvidersModal(),
+    onGetWordAtCursor: () => {
+      const rec = paneEditors.get(state.activePaneId);
+      return rec ? rec.editor.getWordAtCursor() : "";
+    },
   });
 
-  mainSplit.append(sidebar, leftResize, centerCol, rightResize, inspector);
-  shell.append(renderToolbar(toolbarActions), mainSplit, renderStatusBar(statusBarCallbacks));
+  const sidebarWell = document.createElement("div");
+  sidebarWell.className = "sidebar-well" + (state.sidebarOpen ? "" : " collapsed");
+  const sidebarCutout = document.createElement("div");
+  sidebarCutout.className = "sidebar-cutout";
+  sidebarWell.append(sidebarCutout, sidebar);
+
+  const rightShell = document.createElement("div");
+  rightShell.className = "shell-main-col";
+
+  mainSplit.append(centerCol, rightResize, inspector);
+  rightShell.append(renderToolbar(toolbarActions), mainSplit, renderStatusBar(statusBarCallbacks));
+  shell.append(sidebarWell, leftResize, rightShell);
 
   root.innerHTML = "";
   root.append(shell);
 
-  if (prevEditorFocus && state.modeView === "code" && state.activeTabPath) {
-    codeEditor?.focus();
-  } else if (prevComposerFocus) {
-    const next = document.getElementById("agent-composer-input") as HTMLTextAreaElement | null;
+  if (prevEditorFocus) {
+    paneEditors.get(state.activePaneId)?.editor.focus();
+  } else if (prevComposerId) {
+    const next = document.getElementById(prevComposerId) as HTMLTextAreaElement | null;
     if (next) {
       next.focus();
       if (prevComposerPos !== null) next.setSelectionRange(prevComposerPos, prevComposerPos);
@@ -295,75 +441,284 @@ function renderShell(): void {
   }
 }
 
-function renderChromeOnly(): void {
-  const existingTabs = document.querySelector(".tabbar");
-  if (existingTabs) {
-    existingTabs.replaceWith(
-      renderTabBar({
-        onSelectTab: (path) => {
-          state.activeTabPath = path;
-          state.modeView = "code";
-          const tab = state.tabs.find((t) => t.path === path);
-          if (tab) ensureEditor().open(tab.path, tab.content);
-          notify();
-        },
-        onCloseTab: (path) => closeTab(path),
-      }),
-    );
+function renderSplitNode(node: SplitNode): HTMLElement {
+  if (node.type === "pane") {
+    return renderPaneShell(state.panes[node.paneId] ?? activePane());
   }
+
+  const wrap = document.createElement("div");
+  wrap.className = `split-container ${node.direction}`;
+
+  const firstEl = renderSplitNode(node.first);
+  firstEl.style.flex = `${node.ratio} 1 0%`;
+
+  const divider = document.createElement("div");
+  divider.className = `split-divider ${node.direction}`;
+
+  const secondEl = renderSplitNode(node.second);
+  secondEl.style.flex = `${1 - node.ratio} 1 0%`;
+
+  divider.onmousedown = (e) => {
+    e.preventDefault();
+    const isH = node.direction === "horizontal";
+    const startPos = isH ? e.clientX : e.clientY;
+    const rect = wrap.getBoundingClientRect();
+    const total = Math.max(100, isH ? rect.width : rect.height);
+    const startRatio = node.ratio;
+    const onMove = (ev: MouseEvent) => {
+      const cur = isH ? ev.clientX : ev.clientY;
+      const next = Math.max(0.2, Math.min(0.8, startRatio + (cur - startPos) / total));
+      node.ratio = next;
+      firstEl.style.flex = `${next} 1 0%`;
+      secondEl.style.flex = `${1 - next} 1 0%`;
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      syncAllEditorsConfig();
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  wrap.append(firstEl, divider, secondEl);
+  return wrap;
 }
 
-function renderWelcome(): HTMLElement {
+function renderPaneShell(pane: EditorPaneState): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "pane-shell" + (pane.id === state.activePaneId ? " pane-focused" : "");
+  el.onmousedown = () => {
+    if (state.activePaneId !== pane.id) {
+      state.activePaneId = pane.id;
+      const tab = pane.tabs.find((t) => t.id === pane.activeTabId);
+      if (tab?.kind === "conversation") state.activeConversationId = tab.conversationId;
+    }
+  };
+
+  const canClosePane = getAllPaneIds().length > 1;
+  el.append(renderTabBar(pane, tabsCallbacks, canClosePane));
+
+  const tab = pane.tabs.find((t) => t.id === pane.activeTabId) ?? null;
+  if (tab && tab.kind === "file") {
+    const jb = renderJumpBar(pane, tab, tabsCallbacks);
+    if (jb) el.append(jb);
+  }
+
+  const body = document.createElement("div");
+  body.className = "editor-pane-body";
+
+  if (!tab) {
+    if (state.lastError && pane.id === state.activePaneId) {
+      const errBox = document.createElement("div");
+      errBox.className = "editor-error";
+      errBox.innerHTML = `<div class="editor-error-title">Unable to Open File</div><div class="editor-error-path">${escapeText(state.lastError.path)}</div><div class="editor-error-msg">${escapeText(state.lastError.message)}</div>`;
+      body.append(errBox);
+    } else {
+      body.append(renderNoEditor());
+    }
+  } else if (tab.kind === "file") {
+    const buf = state.fileBuffers[tab.path];
+    if (buf) {
+      const { host, editor } = getOrCreatePaneEditor(pane.id);
+      if (editor.getPath() !== buf.path) {
+        const bps = state.breakpoints
+          .filter((b) => b.path === buf.path)
+          .map((b) => ({ line: b.line, enabled: b.enabled }));
+        editor.open(buf.path, buf.content, buf.indentWidth, bps);
+      }
+      body.append(host);
+      requestAnimationFrame(() => editor.refreshMeasure());
+    } else {
+      body.append(renderNoEditor());
+    }
+  } else {
+    body.append(renderNoEditor());
+  }
+
+  el.append(body);
+  return el;
+}
+
+function renderNoEditor(): HTMLElement {
   const el = document.createElement("div");
   el.className = "editor-welcome";
+
+  const ico = document.createElement("div");
+  ico.className = "welcome-icon";
+  ico.innerHTML = icons.appMark();
 
   const title = document.createElement("div");
   title.className = "welcome-title";
   title.textContent = "No Editor";
 
-  const links = document.createElement("div");
-  links.className = "welcome-links";
+  const sub = document.createElement("div");
+  sub.className = "welcome-sub";
+  sub.textContent = "Open a file from the navigator to start editing.";
+
+  const actions = document.createElement("div");
+  actions.className = "welcome-actions";
 
   const openBtn = document.createElement("button");
-  openBtn.className = "quiet-link";
-  openBtn.textContent = "Open Folder…";
+  openBtn.type = "button";
+  openBtn.className = "welcome-pill-btn";
+  openBtn.innerHTML = `${icons.folderOpen()}<span>Open Folder…</span>`;
   openBtn.onclick = () => void pickAndLoadWorkspace();
 
-  const sep = document.createElement("span");
-  sep.className = "welcome-sep";
-  sep.textContent = "·";
-
-  const chatBtn = document.createElement("button");
-  chatBtn.className = "quiet-link";
-  chatBtn.textContent = "New Conversation";
-  chatBtn.onclick = () => createAndFocusConversation();
-
-  links.append(openBtn, sep, chatBtn);
-  el.append(title, links);
+  actions.append(openBtn);
+  el.append(ico, title, sub, actions);
   return el;
 }
 
-function renderDiffReviewPane(): HTMLElement {
+function renderReviewPane(): HTMLElement {
   const pane = document.createElement("div");
-  pane.className = "editor-pane";
-  pane.style.overflowY = "auto";
-  pane.style.padding = "16px 20px";
-  pane.style.gap = "10px";
+  pane.className = "review-pane";
 
-  const conv = activeConversation();
-  const diffs = conv.items.filter((i) => i.kind === "diff");
-  if (diffs.length === 0) {
+  const convDiffs = state.conversations.flatMap((c) => c.items.filter((i) => i.kind === "diff"));
+
+  const head = document.createElement("div");
+  head.className = "review-head";
+
+  const headLeft = document.createElement("div");
+  headLeft.className = "review-head-left";
+  const headIcon = document.createElement("span");
+  headIcon.className = "review-head-icon";
+  headIcon.innerHTML = icons.diff();
+  const title = document.createElement("h2");
+  title.className = "review-title";
+  title.textContent = "Source-Control Review";
+  headLeft.append(headIcon, title);
+
+  if (convDiffs.length > 0) {
+    const count = document.createElement("span");
+    count.className = "review-count-pill";
+    count.textContent = `${convDiffs.length} pending`;
+    headLeft.append(count);
+  }
+
+  const back = document.createElement("button");
+  back.type = "button";
+  back.className = "btn-pill-sm";
+  back.textContent = "Back to Canvas";
+  back.onclick = () => {
+    state.editorMode = "canvas";
+    notify();
+  };
+  head.append(headLeft, back);
+  pane.append(head);
+
+  if (convDiffs.length > 0) {
+    const lbl = document.createElement("div");
+    lbl.className = "review-section-label";
+    lbl.textContent = "Proposed Agent Changes";
+    pane.append(lbl);
+    for (const d of convDiffs) {
+      pane.append(renderDiffCard(d, diffCallbacks));
+    }
+  }
+
+  const gitLbl = document.createElement("div");
+  gitLbl.className = "review-section-label";
+  gitLbl.textContent = "Working Tree Diff";
+  pane.append(gitLbl);
+
+  if (state.gitDiffText.trim()) {
+    pane.append(renderUnifiedGitDiff(state.gitDiffText.slice(0, 32000)));
+  } else {
     const empty = document.createElement("div");
-    empty.className = "editor-welcome";
-    empty.innerHTML = `<p>No proposed or applied diffs in this conversation yet.</p>`;
+    empty.className = "review-empty";
+    empty.innerHTML = `<div class="review-empty-icon">${icons.gitBranch()}</div>
+      <div class="review-empty-title">${state.workspace ? "Working Tree Clean" : "No Workspace Open"}</div>
+      <div class="review-empty-sub">${state.workspace ? "No uncommitted changes found in this repository." : "Open a folder containing a Git repository to review changes."}</div>`;
     pane.append(empty);
-    return pane;
   }
 
-  for (const item of diffs) {
-    pane.append(renderDiffCard(item, diffCallbacks));
-  }
   return pane;
+}
+
+function renderUnifiedGitDiff(rawDiff: string): HTMLElement {
+  const container = document.createElement("div");
+  container.className = "udiff-list";
+
+  const chunks = rawDiff.split(/(?=^diff --git )/m).filter((c) => c.trim().length > 0);
+  const blocks = chunks.length > 0 ? chunks : [rawDiff];
+
+  for (const block of blocks) {
+    const lines = block.replace(/\r\n/g, "\n").split("\n");
+    const headerMatch = lines[0]?.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    const filePath = headerMatch ? headerMatch[2] : "Changes";
+
+    let added = 0;
+    let removed = 0;
+    const bodyLines: { kind: "meta" | "hunk" | "add" | "del" | "ctx"; text: string }[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith("diff --git ") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
+        continue;
+      }
+      if (line.startsWith("@@")) {
+        bodyLines.push({ kind: "hunk", text: line });
+      } else if (line.startsWith("+")) {
+        added++;
+        bodyLines.push({ kind: "add", text: line });
+      } else if (line.startsWith("-")) {
+        removed++;
+        bodyLines.push({ kind: "del", text: line });
+      } else {
+        bodyLines.push({ kind: "ctx", text: line });
+      }
+    }
+
+    const card = document.createElement("div");
+    card.className = "diff-card";
+
+    const head = document.createElement("div");
+    head.className = "diff-card-head";
+    const fileSpan = document.createElement("span");
+    fileSpan.className = "diff-card-file";
+    fileSpan.textContent = filePath;
+    const stats = document.createElement("div");
+    stats.className = "diff-card-stats";
+    if (added > 0) {
+      const a = document.createElement("span");
+      a.className = "diff-stat add";
+      a.textContent = `+${added}`;
+      stats.append(a);
+    }
+    if (removed > 0) {
+      const d = document.createElement("span");
+      d.className = "diff-stat del";
+      d.textContent = `-${removed}`;
+      stats.append(d);
+    }
+    head.append(fileSpan, stats);
+
+    const body = document.createElement("div");
+    body.className = "udiff-body";
+    for (const ln of bodyLines) {
+      const row = document.createElement("div");
+      row.className = `udiff-line ${ln.kind}`;
+      row.textContent = ln.text || " ";
+      body.append(row);
+    }
+
+    card.append(head, body);
+    container.append(card);
+  }
+
+  return container;
+}
+
+function refreshTabBarsOnly(): void {
+  const paneIds = getAllPaneIds();
+  const canClose = paneIds.length > 1;
+  document.querySelectorAll(".pane-shell").forEach((shell, idx) => {
+    const id = paneIds[idx];
+    const pane = id ? state.panes[id] : null;
+    if (!pane) return;
+    const oldBar = shell.querySelector(".tabbar");
+    if (oldBar) oldBar.replaceWith(renderTabBar(pane, tabsCallbacks, canClose));
+  });
 }
 
 function makeColResizer(target: "sidebar" | "inspector"): HTMLElement {
@@ -372,7 +727,6 @@ function makeColResizer(target: "sidebar" | "inspector"): HTMLElement {
   if ((target === "sidebar" && !state.sidebarOpen) || (target === "inspector" && !state.inspectorOpen)) {
     handle.classList.add("hidden");
   }
-
   handle.onmousedown = (e) => {
     e.preventDefault();
     handle.classList.add("dragging");
@@ -380,43 +734,40 @@ function makeColResizer(target: "sidebar" | "inspector"): HTMLElement {
     const cssVar = target === "sidebar" ? "--sidebar-w" : "--inspector-w";
     const startW =
       parseInt(getComputedStyle(document.documentElement).getPropertyValue(cssVar), 10) ||
-      (target === "sidebar" ? 244 : 332);
+      (target === "sidebar" ? 252 : 268);
 
     const onMove = (ev: MouseEvent) => {
       const delta = target === "sidebar" ? ev.clientX - startX : startX - ev.clientX;
-      const min = target === "sidebar" ? 184 : 248;
-      const max = target === "sidebar" ? 420 : 640;
+      const min = target === "sidebar" ? 248 : 220;
+      const max = 440;
       const next = Math.max(min, Math.min(max, startW + delta));
       document.documentElement.style.setProperty(cssVar, `${next}px`);
     };
-
     const onUp = () => {
       handle.classList.remove("dragging");
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      syncAllEditorsConfig();
     };
-
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
   return handle;
 }
 
-function makeRowResizer(): HTMLElement {
+function makeDebugResizer(): HTMLElement {
   const handle = document.createElement("div");
-  handle.className = "terminal-resize" + (state.terminalOpen ? "" : " hidden");
+  handle.className = "debug-resize" + (state.debugOpen ? "" : " hidden");
   handle.onmousedown = (e) => {
     e.preventDefault();
     handle.classList.add("dragging");
     const startY = e.clientY;
     const startH =
-      parseInt(getComputedStyle(document.documentElement).getPropertyValue("--terminal-h"), 10) || 188;
-
+      parseInt(getComputedStyle(document.documentElement).getPropertyValue("--debug-h"), 10) || 210;
     const onMove = (ev: MouseEvent) => {
-      const next = Math.max(104, Math.min(440, startH + (startY - ev.clientY)));
-      document.documentElement.style.setProperty("--terminal-h", `${next}px`);
+      const next = Math.max(112, Math.min(460, startH + (startY - ev.clientY)));
+      document.documentElement.style.setProperty("--debug-h", `${next}px`);
     };
-
     const onUp = () => {
       handle.classList.remove("dragging");
       window.removeEventListener("mousemove", onMove);
@@ -440,29 +791,79 @@ async function loadWorkspace(folder: string): Promise<void> {
   state.tree = {};
   state.expandedDirs = new Set([folder]);
   state.selectedPath = folder;
-  state.tabs = [];
-  state.activeTabPath = null;
+  state.fileBuffers = {};
+  state.panes = { "pane-root": { id: "pane-root", tabs: [], activeTabId: null } };
+  state.splitRoot = { type: "pane", paneId: "pane-root" };
+  state.activePaneId = "pane-root";
   state.taskStatus = "Ready";
+  state.buildDiagnostics = [];
+  state.diagnosticsEscalated = false;
+  state.fileHistory = {};
   shellStartedFor = null;
+  liveDiagsByPath.clear();
+  applyAppearanceVars();
   await api.saveConfig(state.config).catch(() => {});
   await refreshDir(folder);
   await refreshGit(folder);
+  void discoverTestFiles(folder);
   notify();
+}
+
+async function discoverTestFiles(cwd: string): Promise<void> {
+  try {
+    const files = await api.listWorkspaceFiles(cwd, false, 2000);
+    state.testFiles = files.filter((p) => {
+      const n = basename(p).toLowerCase();
+      return (
+        n.includes(".test.") ||
+        n.includes(".spec.") ||
+        n.startsWith("test_") ||
+        n.endsWith("_test.go") ||
+        n.endsWith("_test.rs")
+      );
+    });
+    notify();
+  } catch {
+    state.testFiles = [];
+  }
 }
 
 async function refreshDir(path: string): Promise<void> {
   try {
-    state.tree[path] = await api.listDir(path);
-  } catch (err) {
-    state.lastError = String(err);
+    state.tree[path] = await api.listDir(path, state.showIgnoredFiles);
+  } catch {
+    // keep previous entries
   }
+}
+
+async function toggleShowIgnored(): Promise<void> {
+  state.showIgnoredFiles = !state.showIgnoredFiles;
+  for (const dir of Array.from(state.expandedDirs)) {
+    await refreshDir(dir);
+  }
+  notify();
 }
 
 async function refreshGit(cwd: string): Promise<void> {
   try {
-    state.git = await api.gitInfo(cwd);
+    const [info, status] = await Promise.all([api.gitInfo(cwd), api.gitStatus(cwd)]);
+    state.git = info;
+    state.gitStatus = status;
   } catch {
     state.git = { current: "", branches: [], dirty: false };
+    state.gitStatus = { current: "", dirty: false, entries: [] };
+  }
+  notify();
+}
+
+async function loadFileHistory(path: string): Promise<void> {
+  if (!state.workspace) return;
+  try {
+    state.fileHistory[path] = await api.gitFileHistory(state.workspace, path, 30);
+    notify();
+  } catch {
+    state.fileHistory[path] = [];
+    notify();
   }
 }
 
@@ -471,6 +872,7 @@ async function checkoutBranch(branch: string): Promise<void> {
   try {
     state.git = await api.gitCheckout(state.workspace, branch);
     state.taskStatus = `Switched to ${branch}`;
+    await refreshGit(state.workspace);
   } catch (err) {
     state.taskStatus = String(err).slice(0, 60);
   }
@@ -484,44 +886,69 @@ async function toggleDir(path: string): Promise<void> {
     return;
   }
   state.expandedDirs.add(path);
-  if (!state.tree[path]) {
-    await refreshDir(path);
-  }
+  await refreshDir(path);
   notify();
 }
 
-async function openFile(path: string, recordHistory = true): Promise<void> {
+async function openFile(
+  path: string,
+  opts?: { paneId?: string; line?: number; col?: number; recordHistory?: boolean; split?: boolean },
+): Promise<void> {
   const resolved = resolveWorkspacePath(state.workspace, path);
-  const existing = state.tabs.find((t) => t.path === resolved);
-  if (existing) {
-    state.activeTabPath = existing.path;
-    state.modeView = "code";
-    ensureEditor().open(existing.path, existing.content);
-    if (recordHistory) pushHistory(existing.path);
-    notify();
-    return;
+  const recordHistory = opts?.recordHistory !== false;
+
+  if (!state.fileBuffers[resolved]) {
+    try {
+      const content = await api.readFile(resolved);
+      state.lastError = null;
+      state.fileBuffers[resolved] = {
+        path: resolved,
+        name: basename(resolved),
+        content,
+        savedContent: content,
+        dirty: false,
+        indentWidth: defaultIndentForPath(resolved),
+        lineEnding: detectLineEnding(content),
+        encoding: "UTF-8",
+      };
+    } catch (err) {
+      state.lastError = { path: resolved, message: String(err) };
+      state.taskStatus = `Open Failed`;
+      notify();
+      return;
+    }
   }
 
-  try {
-    const content = await api.readFile(resolved);
-    lastFileError = null;
-    state.tabs.push({
-      path: resolved,
-      name: basename(resolved),
-      content,
-      savedContent: content,
-      dirty: false,
-    });
-    state.activeTabPath = resolved;
-    state.modeView = "code";
-    ensureEditor().open(resolved, content);
-    if (recordHistory) pushHistory(resolved);
-    notify();
-  } catch (err) {
-    lastFileError = { path: resolved, message: String(err) };
-    state.activeTabPath = null;
-    state.taskStatus = `Open failed: ${String(err).slice(0, 48)}`;
-    notify();
+  const tabItem = {
+    id: `file-${crypto.randomUUID().slice(0, 8)}`,
+    kind: "file" as const,
+    path: resolved,
+    title: basename(resolved),
+  };
+
+  let targetPaneId = opts?.paneId ?? state.activePaneId;
+  if (opts?.split) {
+    targetPaneId = splitPaneWithNode(targetPaneId, "horizontal", tabItem);
+  } else {
+    openTabInPane(targetPaneId, tabItem);
+  }
+
+  state.selectedPath = resolved;
+  state.editorMode = "canvas";
+  if (recordHistory) pushHistory(resolved);
+  if (state.inspectorTab === "history") void loadFileHistory(resolved);
+  notify();
+
+  const buf = state.fileBuffers[resolved];
+  if (buf) {
+    const rec = getOrCreatePaneEditor(targetPaneId);
+    const bps = state.breakpoints
+      .filter((b) => b.path === resolved)
+      .map((b) => ({ line: b.line, enabled: b.enabled }));
+    rec.editor.open(buf.path, buf.content, buf.indentWidth, bps);
+    if (opts?.line) {
+      requestAnimationFrame(() => rec.editor.revealLine(opts.line!, opts.col ?? 1));
+    }
   }
 }
 
@@ -532,28 +959,14 @@ function pushHistory(path: string): void {
   state.navIndex = state.navHistory.length - 1;
 }
 
-function closeTab(path: string): void {
-  const idx = state.tabs.findIndex((t) => t.path === path);
-  if (idx < 0) return;
-  state.tabs.splice(idx, 1);
-  if (state.activeTabPath === path) {
-    const next = state.tabs[Math.max(0, idx - 1)];
-    state.activeTabPath = next?.path ?? null;
-    if (next) ensureEditor().open(next.path, next.content);
-  }
-  notify();
-}
-
-async function saveActiveTab(): Promise<void> {
-  const tab = state.tabs.find((t) => t.path === state.activeTabPath);
-  if (!tab) return;
-  const content = codeEditor ? codeEditor.getContent() : tab.content;
+async function saveActiveFile(): Promise<void> {
+  const buf = activeFileBuffer();
+  if (!buf) return;
   try {
-    await api.writeFile(tab.path, content);
-    tab.content = content;
-    tab.savedContent = content;
-    tab.dirty = false;
-    state.taskStatus = `Saved ${tab.name}`;
+    await api.writeFile(buf.path, buf.content);
+    buf.savedContent = buf.content;
+    buf.dirty = false;
+    state.taskStatus = `Saved ${buf.name}`;
     if (state.workspace) void refreshGit(state.workspace);
     notify();
   } catch (err) {
@@ -563,7 +976,7 @@ async function saveActiveTab(): Promise<void> {
 }
 
 async function createNewFile(parentDir: string): Promise<void> {
-  const name = window.prompt("New file name (relative to selected folder):");
+  const name = window.prompt("New file name:");
   if (!name?.trim()) return;
   const fullPath = joinPath(parentDir, name.trim());
   try {
@@ -576,9 +989,210 @@ async function createNewFile(parentDir: string): Promise<void> {
   }
 }
 
-async function savePlanArtifact(): Promise<void> {
+async function runWorkspaceSearch(query: string): Promise<void> {
+  state.findQuery = query;
+  if (!state.workspace || !query.trim()) {
+    state.findResults = [];
+    notify();
+    return;
+  }
+  state.findSearching = true;
+  notify();
+
+  try {
+    if (!state.findRegex) {
+      state.findResults = await api.searchWorkspace(
+        state.workspace,
+        query,
+        state.findCaseSensitive,
+        state.showIgnoredFiles,
+        250,
+      );
+    } else {
+      const re = new RegExp(query, state.findCaseSensitive ? "" : "i");
+      const files = await api.listWorkspaceFiles(state.workspace, state.showIgnoredFiles, 800);
+      const out: SearchMatch[] = [];
+      for (const f of files) {
+        if (out.length >= 250) break;
+        const text = await api.readFile(f).catch(() => "");
+        if (!text) continue;
+        const lines = text.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const m = re.exec(lines[i]);
+          if (m) {
+            out.push({ path: f, line: i + 1, col: m.index + 1, text: lines[i].slice(0, 220) });
+            if (out.length >= 250) break;
+          }
+        }
+      }
+      state.findResults = out;
+    }
+  } catch {
+    state.findResults = [];
+  } finally {
+    state.findSearching = false;
+    notify();
+  }
+}
+
+async function setEditorMode(mode: EditorMode): Promise<void> {
+  state.editorMode = mode;
+  if (mode === "review" && state.workspace) {
+    state.gitDiffText = await api.gitDiff(state.workspace, null).catch(() => "");
+  } else if (mode === "assistant" && getAllPaneIds().length < 2) {
+    const conv = activeConversation();
+    splitPaneWithNode(state.activePaneId, "horizontal", {
+      id: `conv-${crypto.randomUUID().slice(0, 8)}`,
+      kind: "conversation",
+      conversationId: conv.id,
+      title: conv.title,
+    });
+  }
+  notify();
+}
+
+async function setWorkspaceTheme(presetId: string | null): Promise<void> {
   if (!state.workspace) return;
-  const conv = activeConversation();
+  if (presetId) state.config.workspaceThemes[state.workspace] = presetId;
+  else delete state.config.workspaceThemes[state.workspace];
+  applyAppearanceVars();
+  await api.saveConfig(state.config).catch(() => {});
+  notify();
+}
+
+async function toggleEditorOption(key: "lineWrapping" | "quietDiagnostics" | "ligatures"): Promise<void> {
+  state.config.appearance[key] = !state.config.appearance[key];
+  applyAppearanceVars();
+  syncAllEditorsConfig();
+  await api.saveConfig(state.config).catch(() => {});
+  notify();
+}
+
+async function runProjectTask(customCmd?: string): Promise<void> {
+  if (!state.workspace) return;
+  const cmd = customCmd || state.config.runCommand;
+  state.taskRunning = true;
+  state.taskExitCode = null;
+  state.taskStartedAt = Date.now();
+  state.taskStatus = `Running ${cmd}`;
+  state.diagnosticsEscalated = false;
+  if (state.config.appearance.autoOpenDebug) state.debugOpen = true;
+
+  const ev: TerminalEvent = { stream: "status", data: `$ ${cmd}`, source: "task", timestamp: Date.now() };
+  state.terminalLines.push(ev);
+  activeReport = {
+    id: crypto.randomUUID(),
+    command: cmd,
+    startedAt: Date.now(),
+    finishedAt: null,
+    exitCode: null,
+    status: "running",
+    output: [ev],
+  };
+  state.reports.unshift(activeReport);
+  if (state.reports.length > 20) state.reports.pop();
+  notify();
+
+  try {
+    await api.runTask(state.workspace, cmd);
+  } catch (err) {
+    state.taskRunning = false;
+    state.taskExitCode = -1;
+    state.taskStatus = "Run Failed";
+    const errEv: TerminalEvent = { stream: "stderr", data: String(err), source: "task", timestamp: Date.now() };
+    state.terminalLines.push(errEv);
+    activeReport.output.push(errEv);
+    activeReport.status = "failed";
+    activeReport.finishedAt = Date.now();
+    notify();
+  }
+}
+
+async function stopProjectTask(): Promise<void> {
+  await api.stopTask().catch(() => {});
+  state.taskRunning = false;
+  state.taskStatus = "Stopped";
+  if (activeReport && activeReport.status === "running") {
+    activeReport.status = "failed";
+    activeReport.finishedAt = Date.now();
+  }
+  notify();
+}
+
+async function toggleDebugArea(): Promise<void> {
+  state.debugOpen = !state.debugOpen;
+  if (state.debugOpen && state.workspace && shellStartedFor !== state.workspace) {
+    try {
+      await api.terminalStart(state.workspace);
+      shellStartedFor = state.workspace;
+    } catch (err) {
+      state.terminalLines.push({ stream: "stderr", data: String(err), source: "shell", timestamp: Date.now() });
+    }
+  }
+  notify();
+}
+
+function createAndOpenConversation(split: boolean): void {
+  const conv = createConversation(state.config.activeProviderId, "New Conversation");
+  state.conversations.unshift(conv);
+  openConversation(conv.id, split);
+}
+
+function openConversation(convId: string, _split: boolean): void {
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+  conv.unread = false;
+  state.activeConversationId = conv.id;
+  state.sidebarOpen = true;
+  state.sidebarMode = "assistant";
+  notify();
+  requestAnimationFrame(() => document.getElementById(`sb-agent-composer-${conv.id}`)?.focus());
+}
+
+function jumpToNextWaitingConversation(): void {
+  const waiting = state.conversations.filter((c) => !c.archived && c.status === "waiting_permission");
+  const pool =
+    waiting.length > 0
+      ? waiting
+      : state.conversations.filter(
+          (c) => !c.archived && (c.status === "streaming" || c.status === "connecting"),
+        );
+  if (pool.length === 0) return;
+  const curIdx = pool.findIndex((c) => c.id === state.activeConversationId);
+  const next = pool[(curIdx + 1) % pool.length];
+  openConversation(next.id, false);
+}
+
+function createNewGroup(): void {
+  const name = window.prompt("Group name:");
+  if (!name?.trim()) return;
+  const conv = createConversation(state.config.activeProviderId, "New Conversation", name.trim());
+  state.conversations.unshift(conv);
+  openConversation(conv.id, false);
+}
+
+function deleteConversations(ids: string[]): void {
+  const idSet = new Set(ids);
+  state.conversations = state.conversations.filter((c) => !idSet.has(c.id));
+  for (const pane of Object.values(state.panes)) {
+    pane.tabs = pane.tabs.filter((t) => t.kind !== "conversation" || !idSet.has(t.conversationId));
+    if (pane.activeTabId && !pane.tabs.some((t) => t.id === pane.activeTabId)) {
+      pane.activeTabId = pane.tabs[0]?.id ?? null;
+    }
+  }
+  if (idSet.has(state.activeConversationId)) {
+    if (state.conversations.length === 0) {
+      state.conversations.push(createConversation(state.config.activeProviderId, "New Conversation"));
+    }
+    state.activeConversationId = state.conversations[0].id;
+  }
+  notify();
+}
+
+async function savePlanArtifact(convId: string): Promise<void> {
+  if (!state.workspace) return;
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
   const planPath = joinPath(state.workspace, ".wcode/plan.md");
   try {
     await api.writeFile(planPath, conv.planMarkdown);
@@ -591,186 +1205,122 @@ async function savePlanArtifact(): Promise<void> {
   }
 }
 
-async function runProjectTask(): Promise<void> {
-  if (!state.workspace) return;
-  state.taskRunning = true;
-  state.taskStatus = `Running ${state.config.runCommand}`;
-  state.terminalLines.push({
-    stream: "status",
-    data: `$ ${state.config.runCommand}`,
-    source: "task",
-  });
-  notify();
-  try {
-    await api.runTask(state.workspace, state.config.runCommand);
-  } catch (err) {
-    state.taskRunning = false;
-    state.taskStatus = String(err).slice(0, 60);
-    state.terminalLines.push({ stream: "stderr", data: String(err), source: "task" });
-    notify();
-  }
-}
-
-async function toggleTerminal(): Promise<void> {
-  state.terminalOpen = !state.terminalOpen;
-  if (state.terminalOpen && state.workspace && shellStartedFor !== state.workspace) {
-    try {
-      await api.terminalStart(state.workspace);
-      shellStartedFor = state.workspace;
-    } catch (err) {
-      state.terminalLines.push({ stream: "stderr", data: String(err), source: "shell" });
-    }
-  }
-  notify();
-}
-
-function createAndFocusConversation(): void {
-  const conv = createConversation(state.config.activeProviderId, "New Conversation");
-  state.conversations.unshift(conv);
-  state.activeConversationId = conv.id;
-  state.sidebarMode = "assistant";
-  state.sidebarOpen = true;
-  state.inspectorOpen = true;
-  state.inspectorMode = "agent";
-  notify();
-  requestAnimationFrame(() => document.getElementById("agent-composer-input")?.focus());
-}
-
-function createNewGroup(): void {
-  const name = window.prompt("Group name:");
-  if (!name?.trim()) return;
-  const conv = createConversation(state.config.activeProviderId, "New Conversation", name.trim());
-  state.conversations.unshift(conv);
-  state.activeConversationId = conv.id;
-  notify();
-}
-
-async function switchProvider(providerId: string): Promise<void> {
-  if (state.config.activeProviderId === providerId) return;
-  closeAnyPopover();
+async function switchProvider(convId: string, providerId: string): Promise<void> {
+  const conv = state.conversations.find((c) => c.id === convId);
   state.config.activeProviderId = providerId;
-  activeConversation().providerId = providerId;
+  if (conv) conv.providerId = providerId;
   state.commandsLoadingProviderId = null;
   await api.saveConfig(state.config).catch(() => {});
   await api.agentSwitchProvider().catch(() => {});
   notify();
-  void requestProviderCommands();
+  void requestProviderCommands(convId);
 }
 
-async function requestProviderCommands(): Promise<void> {
-  const provider = state.config.providers.find((p) => p.id === state.config.activeProviderId);
+async function requestProviderCommands(convId: string): Promise<void> {
+  const conv = state.conversations.find((c) => c.id === convId) ?? activeConversation();
+  const provider = state.config.providers.find((p) => p.id === conv.providerId);
   if (!provider || provider.kind !== "acp") return;
   if (state.commandsLoadingProviderId === provider.id) return;
 
-  const conv = activeConversation();
   state.commandsLoadingProviderId = provider.id;
   refreshSlashMenu();
-
   try {
     const cmds = await api.agentListCommands(conv.id, provider.id, state.workspace ?? ".");
-    // Only cache non-empty results here; an empty list may be followed shortly by an async
-    // `available_commands_update` notification from the ACP agent.
-    if (cmds.length > 0 || !(provider.id in state.commandsByProvider)) {
-      if (cmds.length > 0) {
-        state.commandsByProvider[provider.id] = cmds;
-      }
-    }
+    if (cmds.length > 0) state.commandsByProvider[provider.id] = cmds;
   } catch {
-    // Keep any previously cached commands; user can still use /plan or retry.
+    // Keep previously cached commands.
   } finally {
-    if (state.commandsLoadingProviderId === provider.id) {
-      state.commandsLoadingProviderId = null;
-    }
+    if (state.commandsLoadingProviderId === provider.id) state.commandsLoadingProviderId = null;
     refreshSlashMenu();
   }
 }
 
-async function sendAgentPrompt(prompt: string): Promise<void> {
-  const conv = activeConversation();
+async function sendAgentPrompt(convId: string, prompt: string): Promise<void> {
+  const conv = state.conversations.find((c) => c.id === convId) ?? activeConversation();
   const isPlan = prompt.startsWith("/plan");
   if (conv.items.length === 0) {
     conv.title = prompt.length > 42 ? `${prompt.slice(0, 42)}…` : prompt;
+    for (const pane of Object.values(state.panes)) {
+      for (const t of pane.tabs) {
+        if (t.kind === "conversation" && t.conversationId === conv.id) t.title = conv.title;
+      }
+    }
   }
 
   const history = conv.items
     .filter((i) => i.kind === "user" || i.kind === "assistant")
-    .map((i) => ({
-      role: i.kind === "user" ? "user" : "assistant",
-      content: i.text ?? "",
-    }))
+    .map((i) => ({ role: i.kind === "user" ? "user" : "assistant", content: i.text ?? "" }))
     .slice(-16);
 
-  conv.items.push({
-    id: crypto.randomUUID(),
-    kind: "user",
-    text: prompt,
-  });
+  conv.items.push({ id: crypto.randomUUID(), kind: "user", text: prompt });
 
   if (isPlan) {
     pendingPlanPromptConv.add(conv.id);
     conv.planApproved = null;
-    conv.planTitle = "Implementation Plan";
-    state.modeView = "plan";
+    conv.artifactTab = "plan";
   }
 
   conv.status = "connecting";
   conv.statusDetail = "Connecting";
-  state.inspectorOpen = true;
-  state.inspectorMode = "agent";
   notify();
 
-  const activeTab = state.tabs.find((t) => t.path === state.activeTabPath);
+  const buf = activeFileBuffer();
   try {
     await api.agentSendPrompt({
       conversationId: conv.id,
-      providerId: state.config.activeProviderId,
+      providerId: conv.providerId || state.config.activeProviderId,
       cwd: state.workspace ?? ".",
       prompt,
       history,
-      activeFilePath: activeTab?.path ?? null,
-      activeFileContent: activeTab?.content ?? null,
+      activeFilePath: buf?.path ?? null,
+      activeFileContent: buf?.content ?? null,
     });
   } catch (err) {
     conv.status = "error";
     conv.statusDetail = "Failed";
-    conv.items.push({
-      id: crypto.randomUUID(),
-      kind: "error",
-      text: String(err),
-    });
+    conv.items.push({ id: crypto.randomUUID(), kind: "error", text: String(err) });
     notify();
   }
 }
 
-async function stopAgent(): Promise<void> {
-  const conv = activeConversation();
-  await api.agentStop(conv.id, state.config.activeProviderId).catch(() => {});
+async function stopAgent(convId: string): Promise<void> {
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+  await api.agentStop(conv.id, conv.providerId || state.config.activeProviderId).catch(() => {});
   conv.status = "idle";
   conv.statusDetail = "Stopped";
   notify();
 }
 
-async function handlePlanDecision(approved: boolean): Promise<void> {
-  const conv = activeConversation();
+async function handlePlanDecision(convId: string, approved: boolean): Promise<void> {
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
   conv.planApproved = approved;
   if (!approved) {
     notify();
     return;
   }
-  const prompt = `Implement the following approved plan carefully:\n\n${conv.planMarkdown}`;
-  await sendAgentPrompt(prompt);
+  let prompt = `Implement the following approved plan carefully:\n\n${conv.planMarkdown}`;
+  if (conv.planAnnotations.length > 0) {
+    const notes = conv.planAnnotations.map((a) => `- [${a.target}]: ${a.text}`).join("\n");
+    prompt += `\n\nAttached inline annotations:\n${notes}`;
+  }
+  await sendAgentPrompt(conv.id, prompt);
 }
 
 async function answerPermission(
+  convId: string,
   item: TranscriptItem,
   optionId: string | null,
   label: string,
 ): Promise<void> {
   if (!item.requestId) return;
   item.resolvedLabel = label;
-  const conv = activeConversation();
-  conv.status = "streaming";
-  conv.statusDetail = "Working";
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (conv) {
+    conv.status = "streaming";
+    conv.statusDetail = "Working";
+  }
   notify();
   await api.agentResolvePermission(item.requestId, optionId).catch(() => {});
 }
@@ -784,14 +1334,19 @@ async function acceptDiff(item: TranscriptItem): Promise<void> {
     }
     item.status = "accepted";
     item.applied = true;
-    const tab = state.tabs.find((t) => t.path === resolved);
-    if (tab) {
-      tab.content = item.newContent ?? "";
-      tab.savedContent = tab.content;
-      tab.dirty = false;
-      codeEditor?.replaceContent(resolved, tab.content);
+    const buf = state.fileBuffers[resolved];
+    if (buf) {
+      buf.content = item.newContent ?? "";
+      buf.savedContent = buf.content;
+      buf.dirty = false;
+      for (const { editor } of paneEditors.values()) {
+        editor.replaceContent(resolved, buf.content);
+      }
     }
-    if (state.workspace) void refreshDir(state.workspace);
+    if (state.workspace) {
+      void refreshDir(state.workspace);
+      void refreshGit(state.workspace);
+    }
     notify();
   } catch (err) {
     state.taskStatus = String(err).slice(0, 60);
@@ -805,12 +1360,14 @@ async function rejectDiff(item: TranscriptItem): Promise<void> {
   try {
     if (item.applied || item.status === "applied") {
       await api.writeFile(resolved, item.oldContent ?? "");
-      const tab = state.tabs.find((t) => t.path === resolved);
-      if (tab) {
-        tab.content = item.oldContent ?? "";
-        tab.savedContent = tab.content;
-        tab.dirty = false;
-        codeEditor?.replaceContent(resolved, tab.content);
+      const buf = state.fileBuffers[resolved];
+      if (buf) {
+        buf.content = item.oldContent ?? "";
+        buf.savedContent = buf.content;
+        buf.dirty = false;
+        for (const { editor } of paneEditors.values()) {
+          editor.replaceContent(resolved, buf.content);
+        }
       }
     }
     item.status = "rejected";
@@ -823,20 +1380,17 @@ async function rejectDiff(item: TranscriptItem): Promise<void> {
 }
 
 function handleAgentEvent(ev: AgentEvent): void {
-  let conv = state.conversations.find((c) => c.id === ev.conversationId);
-  if (!conv) conv = activeConversation();
-  const isBackground = conv.id !== state.activeConversationId;
+  const conv = state.conversations.find((c) => c.id === ev.conversationId) ?? activeConversation();
+  const curTab = activeTab();
+  const isVisible = curTab?.kind === "conversation" && curTab.conversationId === conv.id;
 
   switch (ev.type) {
-    case "available_commands": {
+    case "available_commands":
       state.commandsByProvider[ev.providerId] = ev.commands;
-      if (state.commandsLoadingProviderId === ev.providerId) {
-        state.commandsLoadingProviderId = null;
-      }
+      if (state.commandsLoadingProviderId === ev.providerId) state.commandsLoadingProviderId = null;
       refreshSlashMenu();
       break;
-    }
-    case "status": {
+    case "status":
       conv.status =
         ev.state === "streaming" || ev.state === "connecting" || ev.state === "waiting_permission" || ev.state === "error"
           ? ev.state
@@ -844,40 +1398,31 @@ function handleAgentEvent(ev: AgentEvent): void {
       conv.statusDetail = ev.detail;
       notify();
       break;
-    }
     case "text_delta": {
       const msg = getOrCreateAssistantMsg(conv);
       msg.text = (msg.text ?? "") + ev.text;
-      if (isBackground) conv.unread = true;
-      if (!isBackground && patchStreamingAssistantItem(msg)) {
-        return;
-      }
+      if (!isVisible) conv.unread = true;
+      if (isVisible && patchStreamingAssistantItem(conv.id, msg)) return;
       notify();
       break;
     }
     case "thought_delta": {
       const msg = getOrCreateAssistantMsg(conv);
       msg.thought = (msg.thought ?? "") + ev.text;
-      if (!isBackground && patchStreamingAssistantItem(msg)) {
-        return;
-      }
+      if (!isVisible) conv.unread = true;
+      if (isVisible && patchStreamingAssistantItem(conv.id, msg)) return;
       notify();
       break;
     }
-    case "plan_update": {
+    case "plan_update":
       conv.planTitle = ev.title || "Implementation Plan";
       conv.planMarkdown = ev.markdown;
       conv.planApproved = null;
-      conv.items.push({
-        id: crypto.randomUUID(),
-        kind: "plan_ref",
-        title: conv.planTitle,
-      });
-      if (!isBackground) state.modeView = "plan";
-      else conv.unread = true;
+      conv.artifactTab = "plan";
+      conv.items.push({ id: crypto.randomUUID(), kind: "plan_ref", title: conv.planTitle });
+      if (!isVisible) conv.unread = true;
       notify();
       break;
-    }
     case "tool_call": {
       const existing = conv.items.find((i) => i.kind === "tool" && i.toolId === ev.id);
       if (existing) {
@@ -893,13 +1438,14 @@ function handleAgentEvent(ev: AgentEvent): void {
           toolKind: ev.kind,
           status: ev.status,
           detail: ev.detail,
+          collapsed: true,
         });
       }
       conv.statusDetail = ev.title;
       notify();
       break;
     }
-    case "diff": {
+    case "diff":
       conv.items.push({
         id: crypto.randomUUID(),
         kind: "diff",
@@ -910,23 +1456,25 @@ function handleAgentEvent(ev: AgentEvent): void {
         status: ev.status,
         applied: ev.applied,
       });
+      conv.artifactTab = "changes";
       if (ev.applied) {
         const resolved = resolveWorkspacePath(state.workspace, ev.path);
-        const tab = state.tabs.find((t) => t.path === resolved);
-        if (tab) {
-          tab.content = ev.newContent;
-          tab.savedContent = ev.newContent;
-          tab.dirty = false;
-          codeEditor?.replaceContent(resolved, ev.newContent);
+        const buf = state.fileBuffers[resolved];
+        if (buf) {
+          buf.content = ev.newContent;
+          buf.savedContent = ev.newContent;
+          buf.dirty = false;
+          for (const { editor } of paneEditors.values()) {
+            editor.replaceContent(resolved, ev.newContent);
+          }
         }
       }
-      if (isBackground) conv.unread = true;
+      if (!isVisible) conv.unread = true;
       notify();
       break;
-    }
-    case "permission_request": {
+    case "permission_request":
       conv.status = "waiting_permission";
-      conv.statusDetail = "Needs approval";
+      conv.statusDetail = "Awaiting Input";
       conv.items.push({
         id: crypto.randomUUID(),
         kind: "permission",
@@ -936,38 +1484,31 @@ function handleAgentEvent(ev: AgentEvent): void {
         detail: ev.detail,
         options: ev.options,
       });
-      if (isBackground) conv.unread = true;
+      if (!isVisible) conv.unread = true;
       notify();
       break;
-    }
     case "turn_done": {
       const msgId = activeAssistantMsgId[conv.id];
       const msg = conv.items.find((i) => i.id === msgId);
       delete activeAssistantMsgId[conv.id];
       conv.status = "idle";
       conv.statusDetail = "Ready";
-
       if (msg?.text) {
         if (pendingPlanPromptConv.has(conv.id)) {
           pendingPlanPromptConv.delete(conv.id);
           conv.planMarkdown = msg.text;
           conv.planApproved = null;
-          conv.items.push({
-            id: crypto.randomUUID(),
-            kind: "plan_ref",
-            title: conv.planTitle,
-          });
-          if (!isBackground) state.modeView = "plan";
+          conv.artifactTab = "plan";
+          conv.items.push({ id: crypto.randomUUID(), kind: "plan_ref", title: conv.planTitle });
         }
-        const fileBlocks = extractFileBlocks(msg.text);
-        for (const blk of fileBlocks) {
+        for (const blk of extractFileBlocks(msg.text)) {
           void queueExtractedDiff(conv.id, blk.path, blk.content);
         }
       }
       notify();
       break;
     }
-    case "error": {
+    case "error":
       delete activeAssistantMsgId[conv.id];
       pendingPlanPromptConv.delete(conv.id);
       conv.status = "error";
@@ -978,10 +1519,9 @@ function handleAgentEvent(ev: AgentEvent): void {
         statusCode: ev.statusCode ?? null,
         text: ev.message,
       });
-      if (isBackground) conv.unread = true;
+      if (!isVisible) conv.unread = true;
       notify();
       break;
-    }
   }
 }
 
@@ -1000,65 +1540,143 @@ async function queueExtractedDiff(convId: string, rawPath: string, newContent: s
     status: "pending",
     applied: false,
   });
+  conv.artifactTab = "changes";
   notify();
 }
 
-function getOrCreateAssistantMsg(conv: ReturnType<typeof activeConversation>): TranscriptItem {
+function getOrCreateAssistantMsg(conv: Conversation): TranscriptItem {
   const existingId = activeAssistantMsgId[conv.id];
   if (existingId) {
     const found = conv.items.find((i) => i.id === existingId);
     if (found) return found;
   }
-  const msg: TranscriptItem = {
-    id: crypto.randomUUID(),
-    kind: "assistant",
-    text: "",
-  };
+  const msg: TranscriptItem = { id: crypto.randomUUID(), kind: "assistant", text: "" };
   activeAssistantMsgId[conv.id] = msg.id;
   conv.items.push(msg);
   return msg;
 }
 
+const NAV_TAB_ORDER: NavigatorTab[] = [
+  "project",
+  "source_control",
+  "bookmarks",
+  "find",
+  "issues",
+  "tests",
+  "debug",
+  "breakpoints",
+  "reports",
+];
+
+const INSPECTOR_TAB_ORDER: InspectorTab[] = ["file", "history", "quick_help", "workspace"];
+
 function wireShortcuts(): void {
   window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
-      e.preventDefault();
-      state.sidebarOpen = !state.sidebarOpen;
-      notify();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
+    const mod = e.ctrlKey || e.metaKey;
+    const target = e.target as HTMLElement | null;
+    const inTextInput =
+      target?.tagName === "INPUT" ||
+      target?.tagName === "TEXTAREA" ||
+      Boolean(target?.isContentEditable);
+
+    if (e.key === "Escape") {
+      closeActiveMenu();
+      closeJumpPopup();
+      closeAnyPopover();
+      return;
+    }
+
+    if (!mod) return;
+
+    if (e.altKey && e.key === "0") {
       e.preventDefault();
       state.inspectorOpen = !state.inspectorOpen;
       notify();
-    } else if ((e.ctrlKey || e.metaKey) && e.key === "`") {
+      return;
+    }
+    if (e.altKey && /^[1-4]$/.test(e.key)) {
       e.preventDefault();
-      void toggleTerminal();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
-      e.preventDefault();
-      void pickAndLoadWorkspace();
-    } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
-      e.preventDefault();
-      toolbarActions.onOpenAppearance();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
-      e.preventDefault();
-      openQuickOpenModal();
-    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+      state.inspectorOpen = true;
+      state.inspectorTab = INSPECTOR_TAB_ORDER[Number(e.key) - 1];
+      notify();
+      return;
+    }
+    if (e.altKey && e.key.toLowerCase() === "j") {
       e.preventDefault();
       state.sidebarOpen = true;
-      state.sidebarMode = "files";
       notify();
-      requestAnimationFrame(() => {
-        const input = document.querySelector<HTMLInputElement>(".filter-pill input");
-        input?.focus();
-      });
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      requestAnimationFrame(() => document.getElementById("sidebar-filter-input")?.focus());
+      return;
+    }
+
+    if (e.shiftKey && e.key.toLowerCase() === "y") {
       e.preventDefault();
-      void saveActiveTab();
-    } else if (e.key === "Escape") {
-      closeAnyPopover();
+      void toggleDebugArea();
+      return;
+    }
+    if (e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      state.sidebarOpen = true;
+      state.sidebarMode = "navigators";
+      state.navigatorTab = "find";
+      notify();
+      requestAnimationFrame(() => document.getElementById("find-navigator-input")?.focus());
+      return;
+    }
+    if (e.shiftKey && (e.key === "{" || e.key === "[")) {
+      e.preventDefault();
+      cycleTabInActivePane(-1);
+      notify();
+      return;
+    }
+    if (e.shiftKey && (e.key === "}" || e.key === "]")) {
+      e.preventDefault();
+      cycleTabInActivePane(1);
+      notify();
+      return;
+    }
+
+    if (!e.altKey && !e.shiftKey && e.key === "0") {
+      e.preventDefault();
+      state.sidebarOpen = !state.sidebarOpen;
+      notify();
+      return;
+    }
+    if (!e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+      e.preventDefault();
+      state.sidebarOpen = true;
+      state.sidebarMode = "navigators";
+      state.navigatorTab = NAV_TAB_ORDER[Number(e.key) - 1];
+      if (state.navigatorTab === "source_control" && state.workspace) void refreshGit(state.workspace);
+      notify();
+      return;
+    }
+
+    if (!e.altKey && !e.shiftKey) {
+      const k = e.key.toLowerCase();
+      if (k === "k" && !inTextInput) {
+        e.preventDefault();
+        state.terminalLines = [];
+        notify();
+      } else if (k === "o") {
+        e.preventDefault();
+        void pickAndLoadWorkspace();
+      } else if (k === ",") {
+        e.preventDefault();
+        toolbarActions.onOpenAppearance();
+      } else if (k === "p") {
+        e.preventDefault();
+        openQuickOpenModal();
+      } else if (k === "s") {
+        e.preventDefault();
+        void saveActiveFile();
+      }
     }
   });
 
   window.addEventListener("click", () => {
+    closeActiveMenu();
+    closeJumpPopup();
     closeAnyPopover();
   });
 }
@@ -1094,15 +1712,12 @@ function openQuickOpenModal(): void {
   const allFiles = collectWorkspaceFiles();
   const backdrop = document.createElement("div");
   backdrop.className = "quick-open-backdrop";
-
   const modal = document.createElement("div");
   modal.className = "quick-open-modal";
-
   const input = document.createElement("input");
   input.className = "quick-open-input";
   input.type = "text";
-  input.placeholder = allFiles.length > 0 ? "Jump to file..." : "Open a workspace folder first...";
-
+  input.placeholder = allFiles.length > 0 ? "Open Quickly…" : "Open a Folder First…";
   const list = document.createElement("div");
   list.className = "quick-open-list";
 
@@ -1116,13 +1731,14 @@ function openQuickOpenModal(): void {
     list.innerHTML = "";
     filtered.forEach((fullPath, idx) => {
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "quick-open-item" + (idx === activeIdx ? " active" : "");
       const name = basename(fullPath);
       const rel =
         state.workspace && fullPath.toLowerCase().startsWith(state.workspace.toLowerCase())
           ? fullPath.slice(state.workspace.length).replace(/^[\\/]+/, "")
           : fullPath;
-      btn.innerHTML = `${fileIcon(name)}<span>${name}</span><span class="quick-open-path">${rel}</span>`;
+      btn.innerHTML = `${fileIcon(name)}<span>${escapeText(name)}</span><span class="quick-open-path">${escapeText(rel)}</span>`;
       btn.onclick = () => {
         backdrop.remove();
         void openFile(fullPath);
@@ -1135,23 +1751,18 @@ function openQuickOpenModal(): void {
     activeIdx = 0;
     renderList();
   };
-
   input.onkeydown = (ev) => {
     if (ev.key === "Escape") {
       ev.preventDefault();
       backdrop.remove();
-    } else if (ev.key === "ArrowDown") {
+    } else if (ev.key === "ArrowDown" && filtered.length > 0) {
       ev.preventDefault();
-      if (filtered.length > 0) {
-        activeIdx = (activeIdx + 1) % filtered.length;
-        renderList();
-      }
-    } else if (ev.key === "ArrowUp") {
+      activeIdx = (activeIdx + 1) % filtered.length;
+      renderList();
+    } else if (ev.key === "ArrowUp" && filtered.length > 0) {
       ev.preventDefault();
-      if (filtered.length > 0) {
-        activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
-        renderList();
-      }
+      activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+      renderList();
     } else if (ev.key === "Enter" && filtered[activeIdx]) {
       ev.preventDefault();
       const target = filtered[activeIdx];
@@ -1159,7 +1770,6 @@ function openQuickOpenModal(): void {
       void openFile(target);
     }
   };
-
   backdrop.onclick = (ev) => {
     if (ev.target === backdrop) backdrop.remove();
   };
@@ -1171,18 +1781,45 @@ function openQuickOpenModal(): void {
   input.focus();
 }
 
+function wireFocusAndSystemTheme(): void {
+  const applyFocus = (focused: boolean) => {
+    state.windowFocused = focused;
+    document.documentElement.classList.toggle("window-inactive", !focused);
+  };
+  api.onFocusChanged(applyFocus).catch(() => {});
+  window.addEventListener("focus", () => applyFocus(true));
+  window.addEventListener("blur", () => applyFocus(false));
+
+  const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+  mq?.addEventListener?.("change", () => {
+    if (state.config.appearance.colorScheme === "system") {
+      applyAppearanceVars();
+      notify();
+    }
+  });
+
+  let wasNarrow = window.innerWidth < 920;
+  window.addEventListener("resize", () => {
+    const isNarrow = window.innerWidth < 920;
+    if (isNarrow !== wasNarrow) {
+      wasNarrow = isNarrow;
+      const tb = document.querySelector(".toolbar");
+      if (tb) tb.replaceWith(renderToolbar(toolbarActions));
+    }
+  });
+}
+
 async function bootstrap(): Promise<void> {
   subscribe(renderShell);
   wireShortcuts();
+  wireFocusAndSystemTheme();
 
   try {
-    state.config = await api.getConfig();
-    if (state.config.providers.length > 0 && !state.config.activeProviderId) {
-      state.config.activeProviderId = state.config.providers[0].id;
-    }
+    const raw = await api.getConfig();
+    state.config = normalizeConfig(raw);
     activeConversation().providerId = state.config.activeProviderId;
   } catch {
-    // Keep defaults if config fails to load.
+    // keep defaults
   }
 
   applyAppearanceVars();
@@ -1191,14 +1828,29 @@ async function bootstrap(): Promise<void> {
   await api.onAgentEvent(handleAgentEvent).catch(() => {});
   await api
     .onTerminalEvent((ev) => {
-      state.terminalLines.push(ev);
-      if (state.terminalLines.length > 800) {
-        state.terminalLines.splice(0, state.terminalLines.length - 800);
+      const stamped: TerminalEvent = { ...ev, timestamp: Date.now() };
+      state.terminalLines.push(stamped);
+      if (state.terminalLines.length > 1000) {
+        state.terminalLines.splice(0, state.terminalLines.length - 1000);
+      }
+      if (ev.source === "task" && activeReport && activeReport.status === "running") {
+        activeReport.output.push(stamped);
       }
       if (ev.source === "task") {
         if (ev.stream === "exit") {
           state.taskRunning = false;
-          state.taskStatus = ev.code === 0 ? "Build succeeded" : `Exited (${ev.code ?? -1})`;
+          state.taskExitCode = ev.code ?? -1;
+          state.taskStatus = ev.code === 0 ? "Build Succeeded" : `Exited (${ev.code ?? -1})`;
+          state.buildDiagnostics = parseBuildDiagnostics(
+            activeReport ? activeReport.output : state.terminalLines,
+          );
+          state.diagnosticsEscalated = true;
+          syncAllEditorsConfig();
+          if (activeReport) {
+            activeReport.exitCode = ev.code ?? -1;
+            activeReport.status = ev.code === 0 ? "succeeded" : "failed";
+            activeReport.finishedAt = Date.now();
+          }
           notify();
           return;
         }
@@ -1209,13 +1861,17 @@ async function bootstrap(): Promise<void> {
           return;
         }
       }
-      appendTerminalLine(ev);
+      appendDebugLine(stamped, debugCallbacks);
     })
     .catch(() => {});
 
   if (state.config.recentWorkspace) {
     await loadWorkspace(state.config.recentWorkspace);
   }
+}
+
+function escapeText(str: string): string {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 void bootstrap();

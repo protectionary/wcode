@@ -6,6 +6,9 @@ import type {
   AppConfig,
   DirEntryItem,
   GitBranchInfo,
+  GitCommitItem,
+  GitStatusInfo,
+  SearchMatch,
   SlashCommand,
   TerminalEvent,
 } from "./types";
@@ -15,7 +18,24 @@ export const api = {
   saveConfig: (cfg: AppConfig) => invoke<void>("save_config", { cfg }),
   setGlassMode: (mode: string) => invoke<void>("set_glass_mode", { mode }),
 
-  listDir: (path: string) => invoke<DirEntryItem[]>("list_dir", { path }),
+  listDir: (path: string, includeIgnored = false) =>
+    invoke<DirEntryItem[]>("list_dir", { path, includeIgnored }),
+  listWorkspaceFiles: (cwd: string, includeIgnored = false, maxFiles = 4000) =>
+    invoke<string[]>("list_workspace_files", { cwd, includeIgnored, maxFiles }),
+  searchWorkspace: (
+    cwd: string,
+    query: string,
+    caseSensitive = false,
+    includeIgnored = false,
+    maxResults = 250,
+  ) =>
+    invoke<SearchMatch[]>("search_workspace", {
+      cwd,
+      query,
+      caseSensitive,
+      includeIgnored,
+      maxResults,
+    }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
   writeFile: (path: string, content: string) => invoke<void>("write_file", { path, content }),
   createEntry: (path: string, isDir: boolean) => invoke<void>("create_entry", { path, isDir }),
@@ -23,6 +43,11 @@ export const api = {
 
   gitInfo: (cwd: string) => invoke<GitBranchInfo>("git_info", { cwd }),
   gitCheckout: (cwd: string, branch: string) => invoke<GitBranchInfo>("git_checkout", { cwd, branch }),
+  gitStatus: (cwd: string) => invoke<GitStatusInfo>("git_status", { cwd }),
+  gitFileHistory: (cwd: string, path: string, limit = 30) =>
+    invoke<GitCommitItem[]>("git_file_history", { cwd, path, limit }),
+  gitDiff: (cwd: string, path: string | null = null) =>
+    invoke<string>("git_diff", { cwd, path }),
 
   agentSendPrompt: (req: {
     conversationId: string;
@@ -56,6 +81,9 @@ export const api = {
 
   onTerminalEvent: (handler: (ev: TerminalEvent) => void): Promise<UnlistenFn> =>
     listen<TerminalEvent>("terminal-event", (e) => handler(e.payload)),
+
+  onFocusChanged: (handler: (focused: boolean) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().onFocusChanged(({ payload }) => handler(payload)),
 
   winClose: () => getCurrentWindow().close(),
   winMinimize: () => getCurrentWindow().minimize(),

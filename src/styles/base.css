@@ -15,8 +15,8 @@ body,
   background: transparent;
   color: var(--fg-primary);
   font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.38;
+  font-size: var(--text-body);
+  line-height: var(--lh-body);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
@@ -27,6 +27,7 @@ textarea,
 select {
   font-family: var(--font-ui);
   font-size: inherit;
+  line-height: inherit;
   color: inherit;
   background: none;
   border: none;
@@ -64,12 +65,11 @@ button:disabled {
   background-clip: content-box;
 }
 
-/* Unified macOS Xcode window shell */
 .shell {
   width: 100%;
   height: 100%;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   position: relative;
   background: transparent;
   border: 1px solid var(--shell-border);
@@ -77,7 +77,18 @@ button:disabled {
   overflow: hidden;
 }
 
-/* Full-width content split beneath the unified toolbar */
+.shell-main-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-editor);
+  background-image: var(--bg-editor-image);
+  border-left: none;
+  overflow: hidden;
+}
+
 .main-split {
   flex: 1;
   min-height: 0;
@@ -88,19 +99,110 @@ button:disabled {
   overflow: hidden;
 }
 
-/* Translucent left navigator (#262626-#282828) */
+.sidebar-well {
+  width: calc(var(--sidebar-w) + 16px);
+  min-width: 264px;
+  max-width: 456px;
+  padding: 8px;
+  margin-right: -1px;
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: transparent;
+  border-right: none;
+}
+
+.sidebar-well.collapsed {
+  display: none;
+}
+
+/* Transparent rounded cutout hole revealing native OS Acrylic/Mica desktop
+   while keeping the 8px outer frame and corners seamlessly painted with
+   the same --bg-editor / --bg-editor-image gradient as the editor. */
+.sidebar-cutout {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-color: var(--bg-editor);
+  background-image: var(--bg-editor-image);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  -webkit-mask-image:
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    radial-gradient(circle 16px at 16px 16px, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 0 16px, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 16px 0, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 0 0, transparent 15.5px, #000 16px);
+  -webkit-mask-position:
+    left top,
+    left bottom,
+    left top,
+    right top,
+    left 8px top 8px,
+    right 8px top 8px,
+    left 8px bottom 8px,
+    right 8px bottom 8px;
+  -webkit-mask-size:
+    100% 8px,
+    100% 8px,
+    8px 100%,
+    8px 100%,
+    16px 16px,
+    16px 16px,
+    16px 16px,
+    16px 16px;
+  -webkit-mask-repeat: no-repeat;
+  mask-image:
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    linear-gradient(#000, #000),
+    radial-gradient(circle 16px at 16px 16px, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 0 16px, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 16px 0, transparent 15.5px, #000 16px),
+    radial-gradient(circle 16px at 0 0, transparent 15.5px, #000 16px);
+  mask-position:
+    left top,
+    left bottom,
+    left top,
+    right top,
+    left 8px top 8px,
+    right 8px top 8px,
+    left 8px bottom 8px,
+    right 8px bottom 8px;
+  mask-size:
+    100% 8px,
+    100% 8px,
+    8px 100%,
+    8px 100%,
+    16px 16px,
+    16px 16px,
+    16px 16px,
+    16px 16px;
+  mask-repeat: no-repeat;
+}
+
 .sidebar {
-  width: var(--sidebar-w);
-  min-width: 184px;
-  max-width: 420px;
-  background: var(--bg-sidebar);
-  backdrop-filter: var(--blur-glass);
-  -webkit-backdrop-filter: var(--blur-glass);
-  border-right: 1px solid var(--hairline);
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border-radius: 16px;
+  background: var(--sidebar-glass-bg);
+  backdrop-filter: var(--sidebar-blur);
+  -webkit-backdrop-filter: var(--sidebar-blur);
+  border: 1px solid var(--sidebar-glass-border);
+  box-shadow: var(--sidebar-glass-shadow);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
   overflow: hidden;
+  position: relative;
+  z-index: 2;
 }
 
 .sidebar.collapsed {
@@ -114,22 +216,21 @@ button:disabled {
   display: flex;
   flex-direction: column;
   background: var(--bg-editor);
+  background-image: var(--bg-editor-image);
   position: relative;
   overflow: hidden;
 }
 
-/* Translucent right inspector (#262626) */
 .inspector {
   width: var(--inspector-w);
-  min-width: 248px;
-  max-width: 640px;
+  min-width: 220px;
+  max-width: 420px;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
   background: var(--bg-inspector);
-  backdrop-filter: var(--blur-glass);
-  -webkit-backdrop-filter: var(--blur-glass);
   border-left: 1px solid var(--hairline);
+  border-top: 1px solid var(--hairline);
   overflow: hidden;
 }
 
@@ -138,52 +239,49 @@ button:disabled {
 }
 
 .resize-handle {
-  width: 4px;
+  width: 5px;
   margin: 0 -2px;
   flex-shrink: 0;
   cursor: col-resize;
   position: relative;
-  z-index: 6;
+  z-index: 8;
 }
 
-.resize-handle:hover::after,
 .resize-handle.dragging::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 1.5px;
+  left: 2px;
   width: 1px;
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--accent);
 }
 
 .resize-handle.hidden {
   display: none;
 }
 
-.terminal-resize {
-  height: 4px;
-  margin-top: -2px;
-  margin-bottom: -2px;
+.debug-resize {
+  height: 5px;
+  margin: -2px 0;
   flex-shrink: 0;
   cursor: row-resize;
-  background: transparent;
   position: relative;
-  z-index: 6;
+  z-index: 8;
 }
 
-.terminal-resize:hover::after,
-.terminal-resize.dragging::after {
+.debug-resize:hover::after,
+.debug-resize.dragging::after {
   content: "";
   position: absolute;
   left: 0;
   right: 0;
-  top: 1.5px;
+  top: 2px;
   height: 1px;
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--accent);
 }
 
-.terminal-resize.hidden {
+.debug-resize.hidden {
   display: none;
 }
 
@@ -191,43 +289,39 @@ button:disabled {
   display: none !important;
 }
 
-svg.icon {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  display: block;
-  shape-rendering: geometricPrecision;
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
-svg.icon path,
-svg.icon circle,
-svg.icon rect,
-svg.icon line,
-svg.icon polyline,
-svg.icon polygon {
-  vector-effect: non-scaling-stroke;
+svg.icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: block;
 }
 
 svg.icon-sm {
-  width: 15px;
-  height: 15px;
-}
-
-svg.icon-brand {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  display: block;
-  shape-rendering: geometricPrecision;
-}
-
-svg.icon-lg {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
 }
 
 svg.icon-file {
   width: 16px;
   height: 16px;
+  color: var(--fg-secondary);
+}
+
+.window-inactive .toolbar-icon-btn,
+.window-inactive .tb-pill-btn,
+.window-inactive .tb-circle-btn,
+.window-inactive .title-activity-name,
+.window-inactive .title-activity-sub,
+.window-inactive .statusbar,
+.window-inactive .scheme-btn {
+  color: var(--fg-dim);
+}
+
+.window-inactive .mode-seg-btn.active {
   color: var(--fg-secondary);
 }

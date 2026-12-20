@@ -1,18 +1,18 @@
-import { computeLineDiff, countDiffStats } from "../diff";
-import { icons } from "../icons";
-import { basename } from "../state";
+import { computeSideBySideDiff, countDiffStats } from "../diff";
+import { fileIcon } from "../icons";
+import { basename, notify } from "../state";
 import type { TranscriptItem } from "../types";
 
 export interface DiffCallbacks {
   onAccept: (item: TranscriptItem) => void;
   onReject: (item: TranscriptItem) => void;
   onOpenFile: (path: string) => void;
-  onComment?: (item: TranscriptItem, comment: string) => void;
+  onComment?: (item: TranscriptItem, comment: string, target?: string) => void;
 }
 
 export function renderDiffCard(item: TranscriptItem, cb: DiffCallbacks): HTMLElement {
   const card = document.createElement("div");
-  card.className = "card";
+  card.className = "diff-card";
 
   const oldText = item.oldContent ?? "";
   const newText = item.newContent ?? "";
@@ -20,106 +20,206 @@ export function renderDiffCard(item: TranscriptItem, cb: DiffCallbacks): HTMLEle
   const path = item.path ?? "file";
 
   const head = document.createElement("div");
-  head.className = "card-head";
-  head.innerHTML = `${icons.diff()}<span>${escapeText(basename(path))}</span><span style="color:var(--diff-add-fg);font-weight:400">+${stats.added}</span><span style="color:var(--diff-del-fg);font-weight:400">-${stats.removed}</span>`;
+  head.className = "diff-card-head";
 
+  const fileWrap = document.createElement("div");
+  fileWrap.className = "diff-card-file-wrap";
+  const ico = document.createElement("span");
+  ico.className = "diff-card-ico";
+  ico.innerHTML = fileIcon(basename(path));
+  const nameSpan = document.createElement("span");
+  nameSpan.className = "diff-card-file";
+  nameSpan.textContent = basename(path);
+  fileWrap.append(ico, nameSpan);
+
+  const metaWrap = document.createElement("div");
+  metaWrap.className = "diff-card-stats";
+  const addSpan = document.createElement("span");
+  addSpan.className = "diff-stat add";
+  addSpan.textContent = `+${stats.added}`;
+  const delSpan = document.createElement("span");
+  delSpan.className = "diff-stat del";
+  delSpan.textContent = `-${stats.removed}`;
   const badge = document.createElement("span");
-  badge.className = "badge";
-  badge.textContent = item.status ?? (item.applied ? "applied" : "pending");
-  head.append(badge);
+  const st = (item.status ?? (item.applied ? "Applied" : "Pending")).toLowerCase();
+  badge.className = `diff-status-pill ${st}`;
+  badge.textContent = item.status ?? (item.applied ? "Applied" : "Pending");
+  metaWrap.append(addSpan, delSpan, badge);
+
+  head.append(fileWrap, metaWrap);
   card.append(head);
 
-  const linesEl = document.createElement("div");
-  linesEl.className = "diff-lines";
-  const diffLines = computeLineDiff(oldText, newText, 220);
-  for (const l of diffLines) {
-    const row = document.createElement("div");
-    row.className = `diff-line ${l.kind}`;
-    const sign = document.createElement("span");
-    sign.className = "diff-sign";
-    sign.textContent = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
-    const text = document.createElement("span");
-    text.textContent = l.text;
-    row.append(sign, text);
-    linesEl.append(row);
-  }
-  card.append(linesEl);
-
-  const actions = document.createElement("div");
-  actions.className = "card-actions";
-
-  if (item.status === "pending" || !item.status) {
-    const accept = document.createElement("button");
-    accept.className = "btn-pill-sm primary";
-    accept.innerHTML = `${icons.check()}<span>Accept</span>`;
-    accept.onclick = () => cb.onAccept(item);
-
-    const reject = document.createElement("button");
-    reject.className = "btn-pill-sm";
-    reject.innerHTML = `${icons.close()}<span>Reject</span>`;
-    reject.onclick = () => cb.onReject(item);
-
-    actions.append(accept, reject);
-  } else if (item.status === "applied") {
-    const accept = document.createElement("button");
-    accept.className = "btn-pill-sm primary";
-    accept.textContent = "Keep";
-    accept.onclick = () => cb.onAccept(item);
-
-    const revert = document.createElement("button");
-    revert.className = "btn-pill-sm";
-    revert.textContent = "Revert";
-    revert.onclick = () => cb.onReject(item);
-
-    actions.append(accept, revert);
-  }
-
+  let selectedTarget = "";
   const commentBox = document.createElement("div");
   commentBox.className = "diff-comment-box hidden";
   const commentInput = document.createElement("input");
   commentInput.type = "text";
   commentInput.className = "diff-comment-input";
-  commentInput.placeholder = `Ask agent to revise ${basename(path)}...`;
-  const sendComment = document.createElement("button");
-  sendComment.className = "btn-pill-sm primary";
-  sendComment.textContent = "Send";
-  const submitComment = () => {
+  commentInput.placeholder = `Annotate ${basename(path)}…`;
+  const addNoteBtn = document.createElement("button");
+  addNoteBtn.type = "button";
+  addNoteBtn.className = "btn-pill-sm";
+  addNoteBtn.textContent = "Attach";
+  const sendBtn = document.createElement("button");
+  sendBtn.type = "button";
+  sendBtn.className = "btn-pill-sm primary";
+  sendBtn.textContent = "Send";
+
+  const attachNote = () => {
+    const val = commentInput.value.trim();
+    if (!val) return;
+    item.annotations = item.annotations ?? [];
+    item.annotations.push({
+      id: crypto.randomUUID(),
+      target: selectedTarget || basename(path),
+      text: val,
+      createdAt: Date.now(),
+    });
+    commentInput.value = "";
+    selectedTarget = "";
+    commentBox.classList.add("hidden");
+    notify();
+  };
+
+  const submitNow = () => {
     const val = commentInput.value.trim();
     if (!val || !cb.onComment) return;
+    const tgt = selectedTarget || basename(path);
     commentInput.value = "";
+    selectedTarget = "";
     commentBox.classList.add("hidden");
-    cb.onComment(item, val);
+    cb.onComment(item, val, tgt);
   };
-  sendComment.onclick = submitComment;
+
+  addNoteBtn.onclick = attachNote;
+  sendBtn.onclick = submitNow;
   commentInput.onkeydown = (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      submitComment();
+      if (e.shiftKey) attachNote();
+      else submitNow();
     } else if (e.key === "Escape") {
       commentBox.classList.add("hidden");
     }
   };
-  commentBox.append(commentInput, sendComment);
+  commentBox.append(commentInput, addNoteBtn, sendBtn);
 
-  if (cb.onComment) {
-    const commentBtn = document.createElement("button");
-    commentBtn.className = "btn-pill-sm";
-    commentBtn.textContent = "Comment";
-    commentBtn.onclick = () => {
-      commentBox.classList.toggle("hidden");
-      if (!commentBox.classList.contains("hidden")) {
-        commentInput.focus();
-      }
+  const sbsWrap = document.createElement("div");
+  sbsWrap.className = "sbs-diff-wrap";
+  const table = document.createElement("table");
+  table.className = "sbs-diff-grid";
+  const tbody = document.createElement("tbody");
+  const rows = computeSideBySideDiff(oldText, newText, 240);
+
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+
+    const lLn = document.createElement("td");
+    lLn.className = "ln" + (row.leftKind === "del" ? " del" : "");
+    lLn.textContent = row.leftLine !== null ? String(row.leftLine) : "";
+
+    const lCode = document.createElement("td");
+    lCode.className = "code-cell" + (row.leftKind === "del" ? " del" : "");
+    lCode.textContent = row.leftText || " ";
+
+    const rLn = document.createElement("td");
+    rLn.className = "ln side-sep" + (row.rightKind === "add" ? " add" : "");
+    rLn.textContent = row.rightLine !== null ? String(row.rightLine) : "";
+
+    const rCode = document.createElement("td");
+    rCode.className = "code-cell" + (row.rightKind === "add" ? " add" : "");
+    rCode.textContent = row.rightText || " ";
+
+    const pickTarget = (label: string, snippet: string) => {
+      selectedTarget = `${label}: ${snippet.trim().slice(0, 40)}`;
+      commentInput.placeholder = `Note on ${label}…`;
+      commentBox.classList.remove("hidden");
+      commentInput.focus();
     };
-    actions.append(commentBtn);
+
+    lCode.onclick = () => pickTarget(`Old L${row.leftLine ?? 0}`, row.leftText);
+    rCode.onclick = () => pickTarget(`New L${row.rightLine ?? 0}`, row.rightText);
+
+    tr.append(lLn, lCode, rLn, rCode);
+    tbody.append(tr);
   }
 
-  const open = document.createElement("button");
-  open.className = "btn-pill-sm";
-  open.style.marginLeft = "auto";
-  open.textContent = "Open";
-  open.onclick = () => cb.onOpenFile(path);
-  actions.append(open);
+  table.append(tbody);
+  sbsWrap.append(table);
+  card.append(sbsWrap);
+
+  if (item.annotations && item.annotations.length > 0) {
+    const annList = document.createElement("div");
+    annList.className = "diff-annotations-list";
+    for (const ann of item.annotations) {
+      const chip = document.createElement("div");
+      chip.className = "annotation-chip";
+      const body = document.createElement("div");
+      body.innerHTML = `<div class="annotation-ref">${escapeText(ann.target)}</div><div>${escapeText(ann.text)}</div>`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "tab-close";
+      rm.textContent = "×";
+      rm.onclick = () => {
+        item.annotations = (item.annotations ?? []).filter((x) => x.id !== ann.id);
+        notify();
+      };
+      chip.append(body, rm);
+      annList.append(chip);
+    }
+    card.append(annList);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "diff-card-actions";
+
+  if (!item.status || item.status === "pending") {
+    const accept = document.createElement("button");
+    accept.type = "button";
+    accept.className = "btn-pill-sm primary";
+    accept.textContent = "Accept";
+    accept.onclick = () => cb.onAccept(item);
+
+    const reject = document.createElement("button");
+    reject.type = "button";
+    reject.className = "btn-pill-sm";
+    reject.textContent = "Reject";
+    reject.onclick = () => cb.onReject(item);
+
+    actions.append(accept, reject);
+  } else if (item.status === "applied") {
+    const keep = document.createElement("button");
+    keep.type = "button";
+    keep.className = "btn-pill-sm primary";
+    keep.textContent = "Keep";
+    keep.onclick = () => cb.onAccept(item);
+
+    const revert = document.createElement("button");
+    revert.type = "button";
+    revert.className = "btn-pill-sm";
+    revert.textContent = "Revert";
+    revert.onclick = () => cb.onReject(item);
+
+    actions.append(keep, revert);
+  }
+
+  const annotateBtn = document.createElement("button");
+  annotateBtn.type = "button";
+  annotateBtn.className = "btn-pill-sm";
+  annotateBtn.textContent = "Annotate";
+  annotateBtn.onclick = () => {
+    commentBox.classList.toggle("hidden");
+    if (!commentBox.classList.contains("hidden")) commentInput.focus();
+  };
+  actions.append(annotateBtn);
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "btn-pill-sm";
+  openBtn.style.marginLeft = "auto";
+  openBtn.textContent = "Open File";
+  openBtn.onclick = () => cb.onOpenFile(path);
+  actions.append(openBtn);
 
   card.append(actions, commentBox);
   return card;

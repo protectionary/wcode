@@ -37,11 +37,13 @@ import {
   syntaxHighlighting,
 } from "@codemirror/language";
 import { gotoLine, highlightSelectionMatches, searchKeymap, selectNextOccurrence } from "@codemirror/search";
-import { Compartment, EditorState, type Extension, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, type Extension, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  gutter,
+  GutterMarker,
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
@@ -53,59 +55,43 @@ import {
   WidgetType,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import type { DiagnosticItem } from "./types";
+
+export interface SymbolEntry {
+  name: string;
+  kind: string;
+  line: number;
+}
 
 const editorHighlight = HighlightStyle.define([
-  // Keywords & control flow
   { tag: [tags.keyword, tags.controlKeyword, tags.definitionKeyword, tags.moduleKeyword, tags.operatorKeyword, tags.modifier], color: "var(--syn-keyword)", fontWeight: "500" },
   { tag: [tags.self, tags.bool, tags.null, tags.atom], color: "var(--syn-keyword)", fontWeight: "500" },
-
-  // Types, classes, namespaces, built-ins
   { tag: [tags.typeName, tags.className, tags.namespace, tags.typeOperator], color: "var(--syn-type)" },
   { tag: [tags.standard(tags.typeName), tags.standard(tags.variableName)], color: "var(--syn-builtin)" },
-
-  // Functions & methods
   { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.function(tags.definition(tags.variableName)), tags.function(tags.definition(tags.propertyName))], color: "var(--syn-func)" },
-
-  // Identifiers, properties, constants, labels
   { tag: [tags.name, tags.variableName], color: "var(--syn-ident)" },
   { tag: [tags.propertyName, tags.definition(tags.propertyName)], color: "var(--syn-property)" },
   { tag: [tags.constant(tags.variableName), tags.special(tags.variableName)], color: "var(--syn-constant)" },
   { tag: [tags.labelName], color: "var(--syn-macro)" },
-
-  // Macros, decorators, annotations, preprocessor
   { tag: [tags.macroName, tags.annotation, tags.processingInstruction, tags.meta], color: "var(--syn-macro)" },
-
-  // Strings, escapes, regex, URLs
   { tag: [tags.string, tags.character, tags.docString], color: "var(--syn-string)" },
   { tag: [tags.special(tags.string), tags.escape], color: "var(--syn-macro)", fontWeight: "500" },
   { tag: [tags.regexp], color: "var(--syn-regexp)" },
   { tag: [tags.url, tags.link], color: "var(--syn-type)", textDecoration: "underline", textUnderlineOffset: "2px" },
-
-  // Numbers, units, colors
   { tag: [tags.number, tags.integer, tags.float, tags.unit], color: "var(--syn-number)" },
   { tag: [tags.color], color: "var(--syn-constant)" },
-
-  // Markup (HTML / JSX / XML / SVG)
   { tag: [tags.tagName], color: "var(--syn-tag)" },
   { tag: [tags.attributeName], color: "var(--syn-attr)" },
   { tag: [tags.attributeValue], color: "var(--syn-string)" },
   { tag: [tags.angleBracket], color: "var(--syn-operator)" },
-
-  // Comments
   { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: "var(--syn-comment)", fontStyle: "italic" },
-
-  // Operators & punctuation
   { tag: [tags.operator, tags.compareOperator, tags.logicOperator, tags.arithmeticOperator, tags.definitionOperator, tags.derefOperator, tags.punctuation, tags.separator, tags.bracket, tags.brace, tags.squareBracket, tags.paren], color: "var(--syn-operator)" },
-
-  // Markdown
   { tag: [tags.heading], color: "var(--syn-keyword)", fontWeight: "600" },
   { tag: [tags.strong], fontWeight: "700", color: "var(--fg-primary)" },
   { tag: [tags.emphasis], fontStyle: "italic" },
   { tag: [tags.strikethrough], textDecoration: "line-through", color: "var(--fg-dim)" },
   { tag: [tags.monospace], color: "var(--syn-func)" },
   { tag: [tags.quote], color: "var(--syn-comment)", fontStyle: "italic" },
-
-  // Invalid / syntax errors
   { tag: [tags.invalid], color: "var(--syn-invalid)", textDecoration: "underline wavy var(--syn-invalid)" },
 ]);
 
@@ -146,14 +132,26 @@ const baseTheme = EditorView.theme({
 
 const quietErrMark = Decoration.mark({ class: "cm-quiet-err" });
 const quietWarnMark = Decoration.mark({ class: "cm-quiet-warn" });
+const loudErrMark = Decoration.mark({ class: "cm-loud-err" });
+const loudWarnMark = Decoration.mark({ class: "cm-loud-warn" });
 
-function scanQuietDiagnostics(
+function scanDiagnostics(
   text: string,
   filePath: string,
-): { ranges: { from: number; to: number; severity: "err" | "warn" }[]; errors: number; warnings: number } {
-  const ranges: { from: number; to: number; severity: "err" | "warn" }[] = [];
-  let errors = 0;
-  let warnings = 0;
+): { ranges: { from: number; to: number; severity: "error" | "warning" }[]; items: DiagnosticItem[] } {
+  const ranges: { from: number; to: number; severity: "error" | "warning" }[] = [];
+  const items: DiagnosticItem[] = [];
+  const lines = text.split("\n");
+
+  const posToLineCol = (offset: number): { line: number; col: number } => {
+    let acc = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const next = acc + lines[i].length + 1;
+      if (offset < next) return { line: i + 1, col: offset - acc + 1 };
+      acc = next;
+    }
+    return { line: lines.length, col: 1 };
+  };
 
   if (filePath.toLowerCase().endsWith(".json") && text.trim().length > 0) {
     try {
@@ -163,31 +161,61 @@ function scanQuietDiagnostics(
       const posMatch = msg.match(/position\s+(\d+)/i);
       const from = posMatch ? Math.min(Number(posMatch[1]), Math.max(0, text.length - 1)) : 0;
       const to = Math.min(text.length, from + 1);
-      if (to > from) ranges.push({ from, to, severity: "err" });
-      errors++;
+      if (to > from) ranges.push({ from, to, severity: "error" });
+      const lc = posToLineCol(from);
+      items.push({
+        id: `${filePath}:json:${lc.line}:${lc.col}`,
+        path: filePath,
+        line: lc.line,
+        col: lc.col,
+        severity: "error",
+        message: msg.replace(/^SyntaxError:\s*/i, ""),
+        source: "live",
+      });
     }
     const trailingComma = /,\s*[}\]]/g;
     let tc: RegExpExecArray | null;
     while ((tc = trailingComma.exec(text)) !== null) {
-      ranges.push({ from: tc.index, to: tc.index + 1, severity: "err" });
-      errors++;
+      ranges.push({ from: tc.index, to: tc.index + 1, severity: "error" });
+      const lc = posToLineCol(tc.index);
+      items.push({
+        id: `${filePath}:comma:${lc.line}:${lc.col}`,
+        path: filePath,
+        line: lc.line,
+        col: lc.col,
+        severity: "error",
+        message: "Trailing comma in JSON",
+        source: "live",
+      });
     }
   }
 
   const todoRegex = /\b(?:TODO|FIXME)\b/g;
   let m: RegExpExecArray | null;
   while ((m = todoRegex.exec(text)) !== null) {
-    ranges.push({ from: m.index, to: m.index + m[0].length, severity: "warn" });
-    warnings++;
+    ranges.push({ from: m.index, to: m.index + m[0].length, severity: "warning" });
+    const lc = posToLineCol(m.index);
+    items.push({
+      id: `${filePath}:todo:${lc.line}:${lc.col}`,
+      path: filePath,
+      line: lc.line,
+      col: lc.col,
+      severity: "warning",
+      message: `${m[0]}: ${lines[lc.line - 1]?.trim().slice(0, 80) ?? ""}`,
+      source: "live",
+    });
   }
 
   ranges.sort((a, b) => a.from - b.from);
-  return { ranges, errors, warnings };
+  return { ranges, items };
 }
 
-function makeQuietPlugin(
+function makeDiagPlugin(
   getPath: () => string,
-  onCounts: (errors: number, warnings: number) => void,
+  getEscalated: () => boolean,
+  getQuiet: () => boolean,
+  getBuildIssues: () => DiagnosticItem[],
+  onItems: (path: string, items: DiagnosticItem[]) => void,
 ): Extension {
   return ViewPlugin.fromClass(
     class {
@@ -201,13 +229,53 @@ function makeQuietPlugin(
         }
       }
       build(view: EditorView): DecorationSet {
+        const path = getPath();
         const text = view.state.doc.toString();
-        const { ranges, errors, warnings } = scanQuietDiagnostics(text, getPath());
-        onCounts(errors, warnings);
+        const escalated = getEscalated();
+        const quiet = getQuiet();
+
+        const live = quiet ? scanDiagnostics(text, path) : { ranges: [], items: [] };
+        onItems(path, live.items);
+
+        const allRanges: { from: number; to: number; severity: "error" | "warning"; loud: boolean }[] = live.ranges.map(
+          (r) => ({ ...r, loud: escalated }),
+        );
+
+        if (escalated) {
+          const normPath = path.replace(/\\/g, "/").toLowerCase();
+          for (const bi of getBuildIssues()) {
+            if (bi.path.replace(/\\/g, "/").toLowerCase() !== normPath) continue;
+            if (bi.line < 1 || bi.line > view.state.doc.lines) continue;
+            const ln = view.state.doc.line(bi.line);
+            const from = Math.min(ln.to, ln.from + Math.max(0, bi.col - 1));
+            const to = Math.max(from + 1, ln.to);
+            if (ln.to > ln.from) {
+              allRanges.push({
+                from: Math.min(from, ln.to - 1),
+                to: Math.min(to, ln.to),
+                severity: bi.severity,
+                loud: true,
+              });
+            }
+          }
+        }
+
+        allRanges.sort((a, b) => a.from - b.from || a.to - b.to);
         const builder = new RangeSetBuilder<Decoration>();
-        for (const r of ranges) {
-          if (r.to > r.from && r.to <= text.length) {
-            builder.add(r.from, r.to, r.severity === "err" ? quietErrMark : quietWarnMark);
+        let prevEnd = 0;
+        for (const r of allRanges) {
+          const from = Math.max(r.from, prevEnd);
+          if (r.to > from && r.to <= text.length) {
+            const mark =
+              r.severity === "error"
+                ? r.loud
+                  ? loudErrMark
+                  : quietErrMark
+                : r.loud
+                  ? loudWarnMark
+                  : quietWarnMark;
+            builder.add(from, r.to, mark);
+            prevEnd = r.to;
           }
         }
         return builder.finish();
@@ -215,6 +283,58 @@ function makeQuietPlugin(
     },
     { decorations: (v) => v.decorations },
   );
+}
+
+class BreakpointMarker extends GutterMarker {
+  constructor(private enabled: boolean) {
+    super();
+  }
+  toDOM(): HTMLElement {
+    const el = document.createElement("div");
+    el.className = "cm-bp-marker" + (this.enabled ? "" : " disabled");
+    return el;
+  }
+  eq(other: BreakpointMarker): boolean {
+    return other.enabled === this.enabled;
+  }
+}
+
+const setBreakpointsEffect = StateEffect.define<{ line: number; enabled: boolean }[]>();
+
+const breakpointField = StateField.define<{ line: number; enabled: boolean }[]>({
+  create: () => [],
+  update(val, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setBreakpointsEffect)) return e.value;
+    }
+    return val;
+  },
+});
+
+function makeBreakpointGutter(getPath: () => string, onToggle: (path: string, line: number) => void): Extension {
+  return gutter({
+    class: "cm-breakpoint-gutter",
+    markers: (view) => {
+      const bps = view.state.field(breakpointField, false) ?? [];
+      const builder = new RangeSetBuilder<GutterMarker>();
+      const sorted = [...bps].sort((a, b) => a.line - b.line);
+      for (const bp of sorted) {
+        if (bp.line < 1 || bp.line > view.state.doc.lines) continue;
+        const ln = view.state.doc.line(bp.line);
+        builder.add(ln.from, ln.from, new BreakpointMarker(bp.enabled));
+      }
+      return builder.finish();
+    },
+    domEventHandlers: {
+      mousedown(view, line) {
+        const path = getPath();
+        if (!path) return false;
+        const lineNum = view.state.doc.lineAt(line.from).number;
+        onToggle(path, lineNum);
+        return true;
+      },
+    },
+  });
 }
 
 class ColorSwatchWidget extends WidgetType {
@@ -272,7 +392,6 @@ function handleSmartEnter(view: EditorView, path: string): boolean {
   const line = state.doc.lineAt(sel.head);
   const before = line.text.slice(0, sel.head - line.from);
 
-  // Markdown list & checkbox continuation
   if (lower.endsWith(".md") || lower.endsWith(".mdx")) {
     const taskMatch = before.match(/^(\s*[-*]\s+\[[ xX]\]\s+)(.*)$/);
     if (taskMatch) {
@@ -306,9 +425,8 @@ function handleSmartEnter(view: EditorView, path: string): boolean {
     }
   }
 
-  // Rust doc-comment continuation (/// or //!)
   if (lower.endsWith(".rs")) {
-    const docMatch = before.match(/^(\s*\/\/[\/!]\s?)/);
+    const docMatch = before.match(/^(\s*\/\/[/!]\s?)/);
     if (docMatch) {
       const next = `\n${docMatch[1]}`;
       view.dispatch({ changes: { from: sel.head, insert: next }, selection: { anchor: sel.head + next.length } });
@@ -316,7 +434,6 @@ function handleSmartEnter(view: EditorView, path: string): boolean {
     }
   }
 
-  // JSDoc / block-comment continuation (/** -> * )
   if (
     lower.endsWith(".ts") ||
     lower.endsWith(".tsx") ||
@@ -373,14 +490,14 @@ function languageSnippets(path: string) {
       snippetCompletion("struct ${Name} {\n    ${}\n}", { label: "struct", detail: "struct", type: "snippet" }),
       snippetCompletion("impl ${Name} {\n    ${}\n}", { label: "impl", detail: "impl block", type: "snippet" }),
       snippetCompletion("match ${expr} {\n    ${} => {},\n}", { label: "match", detail: "match", type: "snippet" }),
-      snippetCompletion("println!(\"${}\");", { label: "pr", detail: "println!", type: "snippet" }),
+      snippetCompletion('println!("${}");', { label: "pr", detail: "println!", type: "snippet" }),
     ];
   }
   if (lower.endsWith(".py")) {
     return [
       snippetCompletion("def ${name}(${params}):\n    ${pass}", { label: "def", detail: "function", type: "snippet" }),
       snippetCompletion("class ${Name}:\n    def __init__(self):\n        ${pass}", { label: "class", detail: "class", type: "snippet" }),
-      snippetCompletion("if __name__ == \"__main__\":\n    ${main()}", { label: "main", detail: "entrypoint", type: "snippet" }),
+      snippetCompletion('if __name__ == "__main__":\n    ${main()}', { label: "main", detail: "entrypoint", type: "snippet" }),
     ];
   }
   if (lower.endsWith(".c") || lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".h") || lower.endsWith(".hpp")) {
@@ -399,10 +516,7 @@ function makeSnippetSource(getPath: () => string) {
     if (!word && !context.explicit) return null;
     const options = languageSnippets(getPath());
     if (options.length === 0) return null;
-    return {
-      from: word ? word.from : context.pos,
-      options,
-    };
+    return { from: word ? word.from : context.pos, options };
   };
 }
 
@@ -419,25 +533,36 @@ function isAngleBracketLang(path: string): boolean {
   );
 }
 
+export function languageLabelForPath(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".ts") || lower.endsWith(".mts")) return "TypeScript";
+  if (lower.endsWith(".tsx")) return "TypeScript React";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "JavaScript";
+  if (lower.endsWith(".jsx")) return "JavaScript React";
+  if (lower.endsWith(".rs")) return "Rust";
+  if (lower.endsWith(".py")) return "Python";
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "C";
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx") || lower.endsWith(".hpp")) return "C++";
+  if (lower.endsWith(".json")) return "JSON";
+  if (lower.endsWith(".toml")) return "TOML";
+  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "YAML";
+  if (lower.endsWith(".css") || lower.endsWith(".scss") || lower.endsWith(".less")) return "CSS";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "HTML";
+  if (lower.endsWith(".xml") || lower.endsWith(".svg")) return "XML";
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return "Markdown";
+  if (lower.endsWith(".ps1") || lower.endsWith(".sh") || lower.endsWith(".bash")) return "Shell Script";
+  return "Plain Text";
+}
+
 function languageForPath(path: string): Extension {
   const lower = path.toLowerCase();
   if (lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".mts")) {
-    return [
-      javascript({ typescript: true, jsx: lower.endsWith(".tsx") }),
-      EditorState.tabSize.of(2),
-      indentUnit.of("  "),
-    ];
+    return javascript({ typescript: true, jsx: lower.endsWith(".tsx") });
   }
   if (lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-    return [
-      javascript({ jsx: lower.endsWith(".jsx") }),
-      EditorState.tabSize.of(2),
-      indentUnit.of("  "),
-    ];
+    return javascript({ jsx: lower.endsWith(".jsx") });
   }
-  if (lower.endsWith(".rs")) {
-    return [rust(), EditorState.tabSize.of(4), indentUnit.of("    ")];
-  }
+  if (lower.endsWith(".rs")) return rust();
   if (
     lower.endsWith(".c") ||
     lower.endsWith(".cpp") ||
@@ -446,46 +571,101 @@ function languageForPath(path: string): Extension {
     lower.endsWith(".h") ||
     lower.endsWith(".hpp")
   ) {
-    return [cpp(), EditorState.tabSize.of(4), indentUnit.of("    ")];
+    return cpp();
   }
-  if (lower.endsWith(".py")) {
-    return [python(), EditorState.tabSize.of(4), indentUnit.of("    ")];
-  }
-  if (lower.endsWith(".json") || lower.endsWith(".toml")) {
-    return [json(), EditorState.tabSize.of(2), indentUnit.of("  ")];
-  }
-  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
-    return [yaml(), EditorState.tabSize.of(2), indentUnit.of("  ")];
-  }
+  if (lower.endsWith(".py")) return python();
+  if (lower.endsWith(".json") || lower.endsWith(".toml")) return json();
+  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return yaml();
   if (lower.endsWith(".css") || lower.endsWith(".scss") || lower.endsWith(".less")) {
-    return [css(), cssColorSwatches, EditorState.tabSize.of(2), indentUnit.of("  ")];
+    return [css(), cssColorSwatches];
   }
   if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-    return [html({ autoCloseTags: true }), cssColorSwatches, EditorState.tabSize.of(2), indentUnit.of("  ")];
+    return [html({ autoCloseTags: true }), cssColorSwatches];
   }
-  if (lower.endsWith(".xml") || lower.endsWith(".svg")) {
-    return [xml(), EditorState.tabSize.of(2), indentUnit.of("  ")];
+  if (lower.endsWith(".xml") || lower.endsWith(".svg")) return xml();
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return markdown();
+  return [];
+}
+
+export function extractSymbols(path: string, content: string): SymbolEntry[] {
+  const lower = path.toLowerCase();
+  const lines = content.split("\n");
+  const out: SymbolEntry[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const ln = i + 1;
+
+    if (lower.endsWith(".md") || lower.endsWith(".mdx")) {
+      const h = line.match(/^(#{1,3})\s+(.+)/);
+      if (h) out.push({ name: h[2].trim(), kind: `H${h[1].length}`, line: ln });
+      continue;
+    }
+
+    if (lower.endsWith(".rs")) {
+      const fn = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)/);
+      if (fn) {
+        out.push({ name: fn[1], kind: "fn", line: ln });
+        continue;
+      }
+      const st = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|mod)\s+([A-Za-z_]\w*)/);
+      if (st) {
+        out.push({ name: st[2], kind: st[1], line: ln });
+        continue;
+      }
+      const im = line.match(/^\s*impl(?:<[^>]*>)?\s+([A-Za-z_][\w:<>]*)/);
+      if (im) out.push({ name: `impl ${im[1]}`, kind: "impl", line: ln });
+      continue;
+    }
+
+    if (lower.endsWith(".py")) {
+      const pm = line.match(/^\s*(def|class)\s+([A-Za-z_]\w*)/);
+      if (pm) out.push({ name: pm[2], kind: pm[1], line: ln });
+      continue;
+    }
+
+    if (lower.endsWith(".css") || lower.endsWith(".scss")) {
+      const sel = line.match(/^([.#][A-Za-z0-9_-][^{,]*)\s*\{/);
+      if (sel) out.push({ name: sel[1].trim(), kind: "style", line: ln });
+      continue;
+    }
+
+    const fnDecl = line.match(/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/);
+    if (fnDecl) {
+      out.push({ name: fnDecl[1], kind: "fn", line: ln });
+      continue;
+    }
+    const typeDecl = line.match(/^\s*(?:export\s+)?(?:declare\s+)?(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/);
+    if (typeDecl) {
+      out.push({ name: typeDecl[2], kind: typeDecl[1], line: ln });
+      continue;
+    }
+    const constFn = line.match(/^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(/);
+    if (constFn) out.push({ name: constFn[1], kind: "fn", line: ln });
   }
-  if (lower.endsWith(".md") || lower.endsWith(".mdx")) {
-    return [markdown(), EditorState.tabSize.of(2), indentUnit.of("  ")];
-  }
-  return [EditorState.tabSize.of(2), indentUnit.of("  ")];
+
+  return out;
 }
 
 export interface EditorCallbacks {
   onChange: (path: string, content: string) => void;
   onSave: () => void;
-  onCursor: (line: number, col: number) => void;
-  onDiagnostics: (errors: number, warnings: number) => void;
+  onCursor: (line: number, col: number, sel: { chars: number; lines: number; text: string }) => void;
+  onDiagnostics: (path: string, items: DiagnosticItem[]) => void;
+  onToggleBreakpoint: (path: string, line: number) => void;
 }
 
 export class CodeEditor {
   private view: EditorView;
   private langCompartment = new Compartment();
+  private indentCompartment = new Compartment();
+  private wrapCompartment = new Compartment();
   private diagCompartment = new Compartment();
   private currentPath = "";
   private suppressChange = false;
   private quietEnabled = true;
+  private escalated = false;
+  private buildIssues: DiagnosticItem[] = [];
   private callbacks: EditorCallbacks;
   private tabPositions = new Map<string, { anchor: number; head: number; scrollTop: number; scrollLeft: number }>();
 
@@ -493,6 +673,8 @@ export class CodeEditor {
     this.callbacks = callbacks;
 
     const extensions: Extension[] = [
+      breakpointField,
+      makeBreakpointGutter(() => this.currentPath, callbacks.onToggleBreakpoint),
       lineNumbers(),
       foldGutter({ openText: "⌄", closedText: "›" }),
       highlightActiveLine(),
@@ -523,7 +705,17 @@ export class CodeEditor {
       baseTheme,
       syntaxHighlighting(editorHighlight),
       this.langCompartment.of([]),
-      this.diagCompartment.of(makeQuietPlugin(() => this.currentPath, callbacks.onDiagnostics)),
+      this.indentCompartment.of([EditorState.tabSize.of(2), indentUnit.of("  ")]),
+      this.wrapCompartment.of([]),
+      this.diagCompartment.of(
+        makeDiagPlugin(
+          () => this.currentPath,
+          () => this.escalated,
+          () => this.quietEnabled,
+          () => this.buildIssues,
+          callbacks.onDiagnostics,
+        ),
+      ),
       keymap.of([
         {
           key: "Mod-s",
@@ -551,9 +743,15 @@ export class CodeEditor {
       ]),
       EditorView.updateListener.of((update) => {
         if (update.selectionSet || update.docChanged) {
-          const head = update.state.selection.main.head;
-          const line = update.state.doc.lineAt(head);
-          callbacks.onCursor(line.number, head - line.from + 1);
+          const sel = update.state.selection.main;
+          const line = update.state.doc.lineAt(sel.head);
+          const selText = sel.empty ? "" : update.state.doc.sliceString(sel.from, sel.to);
+          const selLines = sel.empty ? 0 : selText.split("\n").length;
+          callbacks.onCursor(line.number, sel.head - line.from + 1, {
+            chars: selText.length,
+            lines: selLines,
+            text: selText.slice(0, 180),
+          });
         }
         if (update.docChanged && !this.suppressChange && this.currentPath) {
           callbacks.onChange(this.currentPath, update.state.doc.toString());
@@ -567,8 +765,7 @@ export class CodeEditor {
     });
   }
 
-  open(path: string, content: string): void {
-    // Remember cursor and scroll position for the outgoing tab.
+  open(path: string, content: string, indentWidth = 2, breakpoints: { line: number; enabled: boolean }[] = []): void {
     if (this.currentPath) {
       const sel = this.view.state.selection.main;
       this.tabPositions.set(this.currentPath, {
@@ -590,13 +787,22 @@ export class CodeEditor {
         }
       : { anchor: 0 };
 
+    const unit = " ".repeat(Math.max(1, indentWidth));
     this.view.dispatch({
       changes: { from: 0, to: this.view.state.doc.length, insert: content },
       selection,
       effects: [
         this.langCompartment.reconfigure(languageForPath(path)),
+        this.indentCompartment.reconfigure([EditorState.tabSize.of(indentWidth), indentUnit.of(unit)]),
+        setBreakpointsEffect.of(breakpoints),
         this.diagCompartment.reconfigure(
-          this.quietEnabled ? makeQuietPlugin(() => this.currentPath, this.callbacks.onDiagnostics) : [],
+          makeDiagPlugin(
+            () => this.currentPath,
+            () => this.escalated,
+            () => this.quietEnabled,
+            () => this.buildIssues,
+            this.callbacks.onDiagnostics,
+          ),
         ),
       ],
     });
@@ -606,7 +812,6 @@ export class CodeEditor {
         this.view.scrollDOM.scrollLeft = saved.scrollLeft;
       });
     }
-    if (!this.quietEnabled) this.callbacks.onDiagnostics(0, 0);
     this.suppressChange = false;
   }
 
@@ -620,14 +825,57 @@ export class CodeEditor {
     this.suppressChange = false;
   }
 
+  setIndentWidth(width: number): void {
+    const unit = " ".repeat(Math.max(1, width));
+    this.view.dispatch({
+      effects: this.indentCompartment.reconfigure([EditorState.tabSize.of(width), indentUnit.of(unit)]),
+    });
+  }
+
+  setLineWrapping(enabled: boolean): void {
+    this.view.dispatch({
+      effects: this.wrapCompartment.reconfigure(enabled ? EditorView.lineWrapping : []),
+    });
+  }
+
   setQuietDiagnostics(enabled: boolean): void {
     this.quietEnabled = enabled;
+    this.reconfigureDiag();
+  }
+
+  setEscalatedDiagnostics(escalated: boolean, buildIssues: DiagnosticItem[]): void {
+    this.escalated = escalated;
+    this.buildIssues = buildIssues;
+    this.reconfigureDiag();
+  }
+
+  private reconfigureDiag(): void {
     this.view.dispatch({
       effects: this.diagCompartment.reconfigure(
-        enabled ? makeQuietPlugin(() => this.currentPath, this.callbacks.onDiagnostics) : [],
+        makeDiagPlugin(
+          () => this.currentPath,
+          () => this.escalated,
+          () => this.quietEnabled,
+          () => this.buildIssues,
+          this.callbacks.onDiagnostics,
+        ),
       ),
     });
-    if (!enabled) this.callbacks.onDiagnostics(0, 0);
+  }
+
+  setBreakpoints(bps: { line: number; enabled: boolean }[]): void {
+    this.view.dispatch({ effects: setBreakpointsEffect.of(bps) });
+  }
+
+  revealLine(line: number, col = 1): void {
+    const safeLine = Math.max(1, Math.min(this.view.state.doc.lines, line));
+    const ln = this.view.state.doc.line(safeLine);
+    const pos = Math.min(ln.to, ln.from + Math.max(0, col - 1));
+    this.view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    this.view.focus();
   }
 
   refreshMeasure(): void {
@@ -640,6 +888,13 @@ export class CodeEditor {
 
   getContent(): string {
     return this.view.state.doc.toString();
+  }
+
+  getWordAtCursor(): string {
+    const sel = this.view.state.selection.main;
+    if (!sel.empty) return this.view.state.doc.sliceString(sel.from, sel.to).trim();
+    const word = this.view.state.wordAt(sel.head);
+    return word ? this.view.state.doc.sliceString(word.from, word.to) : "";
   }
 
   focus(): void {

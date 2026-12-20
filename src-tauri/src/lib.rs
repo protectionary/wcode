@@ -6,7 +6,7 @@ mod terminal;
 use agent::events::{SendPromptRequest, SlashCommand};
 use agent::AgentManager;
 use config::{AppConfig, ProviderProfile};
-use fs::{DirEntryItem, GitBranchInfo};
+use fs::{DirEntryItem, GitBranchInfo, GitCommitItem, GitStatusInfo, SearchMatch};
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 use terminal::TerminalManager;
 
@@ -27,8 +27,34 @@ fn set_glass_mode(window: WebviewWindow, mode: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_dir(path: String) -> Result<Vec<DirEntryItem>, String> {
-    fs::list_dir(&path)
+fn list_dir(path: String, include_ignored: Option<bool>) -> Result<Vec<DirEntryItem>, String> {
+    fs::list_dir(&path, include_ignored.unwrap_or(false))
+}
+
+#[tauri::command]
+fn list_workspace_files(
+    cwd: String,
+    include_ignored: Option<bool>,
+    max_files: Option<usize>,
+) -> Result<Vec<String>, String> {
+    fs::list_workspace_files(&cwd, include_ignored.unwrap_or(false), max_files.unwrap_or(4000))
+}
+
+#[tauri::command]
+fn search_workspace(
+    cwd: String,
+    query: String,
+    case_sensitive: Option<bool>,
+    include_ignored: Option<bool>,
+    max_results: Option<usize>,
+) -> Result<Vec<SearchMatch>, String> {
+    fs::search_workspace(
+        &cwd,
+        &query,
+        case_sensitive.unwrap_or(false),
+        include_ignored.unwrap_or(false),
+        max_results.unwrap_or(250),
+    )
 }
 
 #[tauri::command]
@@ -59,6 +85,25 @@ fn git_info(cwd: String) -> Result<GitBranchInfo, String> {
 #[tauri::command]
 fn git_checkout(cwd: String, branch: String) -> Result<GitBranchInfo, String> {
     fs::git_checkout(&cwd, &branch)
+}
+
+#[tauri::command]
+fn git_status(cwd: String) -> Result<GitStatusInfo, String> {
+    fs::git_status(&cwd)
+}
+
+#[tauri::command]
+fn git_file_history(
+    cwd: String,
+    path: String,
+    limit: Option<usize>,
+) -> Result<Vec<GitCommitItem>, String> {
+    fs::git_file_history(&cwd, &path, limit.unwrap_or(30))
+}
+
+#[tauri::command]
+fn git_diff(cwd: String, path: Option<String>) -> Result<String, String> {
+    fs::git_diff(&cwd, path.as_deref())
 }
 
 #[tauri::command]
@@ -220,12 +265,17 @@ pub fn run() {
             save_config,
             set_glass_mode,
             list_dir,
+            list_workspace_files,
+            search_workspace,
             read_file,
             write_file,
             create_entry,
             open_folder,
             git_info,
             git_checkout,
+            git_status,
+            git_file_history,
+            git_diff,
             agent_send_prompt,
             agent_list_commands,
             agent_resolve_permission,

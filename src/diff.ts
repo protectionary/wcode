@@ -3,14 +3,27 @@ export interface DiffLine {
   text: string;
 }
 
-export function computeLineDiff(oldText: string, newText: string, maxLines = 400): DiffLine[] {
+export interface SideBySideRow {
+  leftLine: number | null;
+  leftText: string;
+  leftKind: "ctx" | "del" | "empty";
+  rightLine: number | null;
+  rightText: string;
+  rightKind: "ctx" | "add" | "empty";
+}
+
+function lcsDiff(oldText: string, newText: string, maxLines = 600): { kind: "ctx" | "add" | "del"; text: string; oldLn: number | null; newLn: number | null }[] {
   const a = oldText === "" ? [] : oldText.replace(/\r\n/g, "\n").split("\n");
   const b = newText === "" ? [] : newText.replace(/\r\n/g, "\n").split("\n");
 
   if (a.length * b.length > 90000) {
-    const out: DiffLine[] = [];
-    for (const line of a.slice(0, maxLines / 2)) out.push({ kind: "del", text: line });
-    for (const line of b.slice(0, maxLines / 2)) out.push({ kind: "add", text: line });
+    const out: { kind: "ctx" | "add" | "del"; text: string; oldLn: number | null; newLn: number | null }[] = [];
+    for (let i = 0; i < Math.min(a.length, maxLines / 2); i++) {
+      out.push({ kind: "del", text: a[i], oldLn: i + 1, newLn: null });
+    }
+    for (let j = 0; j < Math.min(b.length, maxLines / 2); j++) {
+      out.push({ kind: "add", text: b[j], oldLn: null, newLn: j + 1 });
+    }
     return out;
   }
 
@@ -28,24 +41,30 @@ export function computeLineDiff(oldText: string, newText: string, maxLines = 400
     }
   }
 
-  const full: DiffLine[] = [];
+  const full: { kind: "ctx" | "add" | "del"; text: string; oldLn: number | null; newLn: number | null }[] = [];
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
     if (a[i] === b[j]) {
-      full.push({ kind: "ctx", text: a[i] });
+      full.push({ kind: "ctx", text: a[i], oldLn: i + 1, newLn: j + 1 });
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      full.push({ kind: "del", text: a[i] });
+      full.push({ kind: "del", text: a[i], oldLn: i + 1, newLn: null });
       i++;
     } else {
-      full.push({ kind: "add", text: b[j] });
+      full.push({ kind: "add", text: b[j], oldLn: null, newLn: j + 1 });
       j++;
     }
   }
-  while (i < m) full.push({ kind: "del", text: a[i++] });
-  while (j < n) full.push({ kind: "add", text: b[j++] });
+  while (i < m) {
+    full.push({ kind: "del", text: a[i], oldLn: i + 1, newLn: null });
+    i++;
+  }
+  while (j < n) {
+    full.push({ kind: "add", text: b[j], oldLn: null, newLn: j + 1 });
+    j++;
+  }
 
   const changedIdx = new Set<number>();
   for (let k = 0; k < full.length; k++) {
@@ -55,12 +74,59 @@ export function computeLineDiff(oldText: string, newText: string, maxLines = 400
     }
   }
 
-  const compact = changedIdx.size > 0 ? full.filter((_, idx) => changedIdx.has(idx)) : full.slice(0, 30);
+  const compact = changedIdx.size > 0 ? full.filter((_, idx) => changedIdx.has(idx)) : full.slice(0, 40);
   return compact.slice(0, maxLines);
 }
 
+export function computeLineDiff(oldText: string, newText: string, maxLines = 400): DiffLine[] {
+  return lcsDiff(oldText, newText, maxLines).map(({ kind, text }) => ({ kind, text }));
+}
+
+export function computeSideBySideDiff(oldText: string, newText: string, maxRows = 300): SideBySideRow[] {
+  const ops = lcsDiff(oldText, newText, maxRows * 2);
+  const rows: SideBySideRow[] = [];
+  let idx = 0;
+
+  while (idx < ops.length && rows.length < maxRows) {
+    const cur = ops[idx];
+    if (cur.kind === "ctx") {
+      rows.push({
+        leftLine: cur.oldLn,
+        leftText: cur.text,
+        leftKind: "ctx",
+        rightLine: cur.newLn,
+        rightText: cur.text,
+        rightKind: "ctx",
+      });
+      idx++;
+      continue;
+    }
+
+    const dels: typeof ops = [];
+    const adds: typeof ops = [];
+    while (idx < ops.length && ops[idx].kind === "del") dels.push(ops[idx++]);
+    while (idx < ops.length && ops[idx].kind === "add") adds.push(ops[idx++]);
+
+    const count = Math.max(dels.length, adds.length);
+    for (let k = 0; k < count && rows.length < maxRows; k++) {
+      const d = dels[k];
+      const a = adds[k];
+      rows.push({
+        leftLine: d ? d.oldLn : null,
+        leftText: d ? d.text : "",
+        leftKind: d ? "del" : "empty",
+        rightLine: a ? a.newLn : null,
+        rightText: a ? a.text : "",
+        rightKind: a ? "add" : "empty",
+      });
+    }
+  }
+
+  return rows;
+}
+
 export function countDiffStats(oldText: string, newText: string): { added: number; removed: number } {
-  const lines = computeLineDiff(oldText, newText, 2000);
+  const lines = lcsDiff(oldText, newText, 2000);
   let added = 0;
   let removed = 0;
   for (const l of lines) {

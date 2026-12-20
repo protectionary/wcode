@@ -33,6 +33,7 @@
     "@tauri-apps/api": "^2.4.0"
   },
   "devDependencies": {
+    "@phosphor-icons/core": "^2.1.1",
     "@tauri-apps/cli": "^2.4.0",
     "typescript": "^5.8.2",
     "vite": "^6.2.2"
