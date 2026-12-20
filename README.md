@@ -33,7 +33,7 @@
 
 grab the latest `wcode_*_x64-setup.exe` from [releases](https://github.com/protectionary/wcode/releases/latest) and run it.
 
-the installer isnt signed so windows smartscreen will probably pop up — just click **more info -> run anyway**.
+the installer isnt signed so windows smartscreen will probably pop up. just click **more info -> run anyway**.
 
 ## run
 
@@ -59,7 +59,7 @@ npm run tauri build
 
 ## why?
 
-idk i just used renzyx's wacos way too much and uhm yeah my dream is to get an imac
+idk i just used renzyx's wacos way too much and any other ide is just not doing it for me.
 
 ## copyright
 
